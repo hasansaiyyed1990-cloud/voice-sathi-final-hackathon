@@ -4,6 +4,8 @@ import android.Manifest;
 import android.content.ContentProviderOperation;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Rect;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.media.AudioManager;
@@ -19,13 +21,6 @@ import androidx.core.content.ContextCompat;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -34,7 +29,7 @@ import java.util.concurrent.Executors;
 /**
  * ActionExecutor implements complete end-to-end execution for:
  * 1. Mom Essentials (Background Contact Save, WhatsApp Auto-Send, Screenshot + Share)
- * 2. GPay UPI Payment (Double voice confirmation, stops safely at UPI PIN screen)
+ * 2. GPay guidance is handled separately by PaymentGuide.
  * 3. Grocery Price Comparison (Blinkit & Zepto screen dumps -> Gemini price verdict)
  * 4. AI Phone Doctor (Settings.System + StatFs + 6-step Accessibility self-healing)
  * 5. Camera World Reader ("Meri Aankhein" -> rear camera frame -> Gemini multimodal)
@@ -42,8 +37,6 @@ import java.util.concurrent.Executors;
 public class ActionExecutor {
 
     private static final String TAG = "ActionExecutor";
-    private static final String GEMINI_ENDPOINT =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=";
     private static final int MAX_DOCTOR_STEPS = 6;
 
     public interface ExecutionCallback {
@@ -51,23 +44,46 @@ public class ActionExecutor {
     }
 
     public enum PendingConfirmationType {
+        VIDEO_CONTACT,
+        FORWARD_CONFIRM,
         NONE,
+        PHONE_DOCTOR_HEAL,
+        WHATSAPP_SEND_CONFIRM,
         UPI_FIRST_CONFIRM,
-        UPI_SECOND_CONFIRM,
-        PHONE_DOCTOR_HEAL
+        UPI_SECOND_CONFIRM
     }
 
-    private static class PendingUpiRequest {
-        final String payeeName;
-        final String upiId;
-        final String amount;
-        final String note;
+    private static class PendingWhatsAppMessage {
+        final String displayName;
+        final String phoneDigits;
+        final String messageText;
 
-        PendingUpiRequest(String payeeName, String upiId, String amount, String note) {
-            this.payeeName = payeeName;
-            this.upiId = upiId;
+        PendingWhatsAppMessage(String displayName, String phoneDigits, String messageText) {
+            this.displayName = displayName;
+            this.phoneDigits = phoneDigits;
+            this.messageText = messageText;
+        }
+    }
+
+    private static class ResolvedContact {
+        final String displayName;
+        final String phoneDigits;
+
+        ResolvedContact(String displayName, String phoneDigits) {
+            this.displayName = displayName;
+            this.phoneDigits = phoneDigits;
+        }
+    }
+
+    private static class PendingUpiPayment {
+        final String displayName;
+        final String amount;
+        final String phoneDigits;
+
+        PendingUpiPayment(String displayName, String amount, String phoneDigits) {
+            this.displayName = displayName;
             this.amount = amount;
-            this.note = note;
+            this.phoneDigits = phoneDigits;
         }
     }
 
@@ -77,12 +93,14 @@ public class ActionExecutor {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private volatile PendingConfirmationType pendingConfirmation = PendingConfirmationType.NONE;
-    private volatile PendingUpiRequest pendingUpiRequest;
     private volatile String pendingDoctorIssue = "";
+    private volatile PendingWhatsAppMessage pendingWhatsAppMessage;
+    private volatile PendingUpiPayment pendingUpiPayment;
 
     public ActionExecutor(Context context, HumanVoiceEngine voiceEngine) {
         this.context = context.getApplicationContext();
         this.voiceEngine = voiceEngine;
+        shopping = new ShoppingFlow(this.context, voiceEngine);
     }
 
     public boolean hasPendingConfirmation() {
@@ -90,18 +108,37 @@ public class ActionExecutor {
     }
 
     public void clearPendingConfirmation() {
+        mainHandler.removeCallbacks(expirePrompt);
+        forwardTarget = null;
         pendingConfirmation = PendingConfirmationType.NONE;
-        pendingUpiRequest = null;
         pendingDoctorIssue = "";
+        pendingWhatsAppMessage = null;
+        pendingUpiPayment = null;
     }
 
     /**
-     * Handles user's "Haan" / "Nahi" response when waiting for GPay double confirmation
-     * or AI Phone Doctor self-healing confirmation.
+     * Handles user's "Haan" / "Nahi" response when waiting for
+     * AI Phone Doctor self-healing confirmation.
      */
     public void handleConfirmationResponse(String userSpeech, ExecutionCallback callback) {
+        if (pendingConfirmation == PendingConfirmationType.VIDEO_CONTACT ||
+                pendingConfirmation == PendingConfirmationType.FORWARD_CONFIRM) {
+            boolean video = pendingConfirmation == PendingConfirmationType.VIDEO_CONTACT;
+            String number = forwardTarget;
+            String answer = userSpeech == null ? "" : userSpeech.trim();
+            clearPendingConfirmation();
+            if (android.os.SystemClock.elapsedRealtime() >= localExpiry || answer.isEmpty()
+                    || answer.matches("(?i)no|nahi|nahin|cancel|stop|नहीं|रुको|कैंसल")) {
+                deliver(callback, false, false, false, "रद्द कर दिया।");
+            } else if (video) {
+                openChat(answer.replaceFirst(" (?:ko|को)$", ""), true, callback);
+            } else if (PaymentRequest.yes(answer) && number != null) {
+                sendForwarding(number, callback);
+            } else deliver(callback, false, false, false, "फॉरवर्डिंग नहीं बदली।");
+            return;
+        }
         String lower = userSpeech != null ? userSpeech.trim().toLowerCase(Locale.ROOT) : "";
-        boolean isYes = containsAny(lower, "haan", "han", "yes", "theek hai", "kar do", "bhej do", "ok", "confirm");
+        boolean isYes = PaymentRequest.yes(lower) || lower.matches("theek hai|kar do|bhej do|ok|confirm|कर दो|ठीक है");
         boolean isNo = containsAny(lower, "nahi", "na", "no", "cancel", "band", "mat", "ruko");
 
         if (isNo || !isYes) {
@@ -110,25 +147,35 @@ public class ActionExecutor {
             return;
         }
 
-        if (pendingConfirmation == PendingConfirmationType.UPI_FIRST_CONFIRM && pendingUpiRequest != null) {
-            pendingConfirmation = PendingConfirmationType.UPI_SECOND_CONFIRM;
-            String msg = "Double check: Kya aap pakka " + pendingUpiRequest.payeeName + " ko "
-                    + pendingUpiRequest.amount + " rupaye bhejna chahte hain? Dobara 'Haan' bolein.";
-            deliver(callback, true, false, true, msg);
-            return;
-        }
-
-        if (pendingConfirmation == PendingConfirmationType.UPI_SECOND_CONFIRM && pendingUpiRequest != null) {
-            PendingUpiRequest req = pendingUpiRequest;
-            clearPendingConfirmation();
-            launchGPayUpiIntent(req, callback);
-            return;
-        }
-
         if (pendingConfirmation == PendingConfirmationType.PHONE_DOCTOR_HEAL) {
             String issue = pendingDoctorIssue;
             clearPendingConfirmation();
             healPhoneAfterConfirmation(issue, callback);
+            return;
+        }
+
+        if (pendingConfirmation == PendingConfirmationType.WHATSAPP_SEND_CONFIRM && pendingWhatsAppMessage != null) {
+            PendingWhatsAppMessage msg = pendingWhatsAppMessage;
+            clearPendingConfirmation();
+            executeWhatsAppSend(msg, callback);
+            return;
+        }
+
+        if (pendingConfirmation == PendingConfirmationType.UPI_FIRST_CONFIRM && pendingUpiPayment != null) {
+            PendingUpiPayment p = pendingUpiPayment;
+            pendingConfirmation = PendingConfirmationType.UPI_SECOND_CONFIRM;
+            deliver(callback, true, false, true,
+                    "Aakhri pushti. " + p.displayName + " ke liye " + p.amount
+                            + " rupaye. Kya Google Pay kholun? Haan ya Nahi?");
+            return;
+        }
+
+        if (pendingConfirmation == PendingConfirmationType.UPI_SECOND_CONFIRM && pendingUpiPayment != null) {
+            PendingUpiPayment p = pendingUpiPayment;
+            pendingUpiPayment = null;
+            pendingConfirmation = PendingConfirmationType.NONE;
+            executeGPayFlow(p, callback);
+            return;
         }
     }
 
@@ -192,19 +239,37 @@ public class ActionExecutor {
     }
 
     public void sendWhatsAppMessage(String contactOrPhone, String messageText, ExecutionCallback callback) {
+        String cleanContact = contactOrPhone != null ? contactOrPhone.trim() : "";
+        String cleanMessage = messageText != null ? messageText.trim() : "";
+
+        if (cleanContact.isEmpty() || cleanMessage.isEmpty()
+                || containsAny(cleanContact.toLowerCase(Locale.ROOT), "kholo", "khol", "open", "chalu", "launch")) {
+            deliver(callback, false, false, true, "Kisko aur kya message bhejna hai?");
+            return;
+        }
+
         executor.execute(() -> {
-            String phone = resolveWhatsAppDigits(contactOrPhone);
-            if (phone == null) {
+            ResolvedContact resolved = resolveWhatsAppContact(cleanContact);
+            if (resolved == null) {
                 deliver(callback, false, false, true,
-                        contactOrPhone + " ka number contacts mein nahi mila. Kripya number ya poora naam bolein.");
+                        cleanContact + " ka number contacts mein nahi mila. Kripya poora naam ya number bolein.");
                 return;
             }
 
-            speakUpdate("WhatsApp khol kar message bhej rahi hoon.");
+            pendingWhatsAppMessage = new PendingWhatsAppMessage(resolved.displayName, resolved.phoneDigits, cleanMessage);
+            pendingConfirmation = PendingConfirmationType.WHATSAPP_SEND_CONFIRM;
+            deliver(callback, true, false, true,
+                    resolved.displayName + " ko '" + cleanMessage + "' bheju? Haan ya Nahi?");
+        });
+    }
+
+    private void executeWhatsAppSend(PendingWhatsAppMessage msg, ExecutionCallback callback) {
+        executor.execute(() -> {
+            speakUpdate("WhatsApp khol kar " + msg.displayName + " ko message bhej rahi hoon.");
             try {
-                String encodedMsg = messageText != null ? Uri.encode(messageText) : "";
+                String encodedMsg = Uri.encode(msg.messageText);
                 Intent intent = new Intent(Intent.ACTION_VIEW);
-                intent.setData(Uri.parse("https://wa.me/" + phone + "?text=" + encodedMsg));
+                intent.setData(Uri.parse("https://wa.me/" + msg.phoneDigits + "?text=" + encodedMsg));
                 intent.setPackage("com.whatsapp");
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 context.startActivity(intent);
@@ -222,7 +287,7 @@ public class ActionExecutor {
                 }
 
                 if (sent) {
-                    deliver(callback, true, false, false, "WhatsApp message bhej diya gaya hai.");
+                    deliver(callback, true, false, false, msg.displayName + " ko WhatsApp message bhej diya gaya hai.");
                 } else {
                     deliver(callback, true, false, false,
                             "WhatsApp par message likh diya hai. Kripya Send button daba dein.");
@@ -231,6 +296,139 @@ public class ActionExecutor {
                 Log.e(TAG, "WhatsApp send failed", e);
                 deliver(callback, false, false, false, "WhatsApp kholne mein dikkat aayi.");
             }
+        });
+    }
+
+    public void startGPayPayment(String recipient, String amount, ExecutionCallback callback) {
+        String cleanRecipient = recipient != null ? recipient.trim() : "";
+        String cleanAmount = amount != null ? amount.trim() : "";
+        if (cleanRecipient.isEmpty()) {
+            deliver(callback, false, false, true, "Kisko payment bhejna hai? Naam ya number boliye.");
+            return;
+        }
+        if (cleanAmount.isEmpty() || !cleanAmount.matches("[0-9]+")) {
+            deliver(callback, false, false, true, "Kitna amount bhejna hai? Rakam boliye.");
+            return;
+        }
+
+        ResolvedContact resolved = resolveWhatsAppContact(cleanRecipient);
+        String phoneDigits = resolved != null ? resolved.phoneDigits : null;
+        String displayName = resolved != null ? resolved.displayName : cleanRecipient;
+
+        pendingUpiPayment = new PendingUpiPayment(displayName, cleanAmount, phoneDigits);
+        pendingConfirmation = PendingConfirmationType.UPI_FIRST_CONFIRM;
+        deliver(callback, true, false, true,
+                "Pehli pushti. " + displayName + " ko " + cleanAmount
+                        + " rupaye bhejne hain? Haan ya Nahi?");
+    }
+
+    private void executeGPayFlow(PendingUpiPayment p, ExecutionCallback callback) {
+        executor.execute(() -> {
+            String recipientLabel = p.displayName;
+            String amount = p.amount;
+            String phoneOrName = (p.phoneDigits != null && !p.phoneDigits.isEmpty())
+                    ? p.phoneDigits : p.displayName;
+
+            try {
+                Intent launch = context.getPackageManager().getLaunchIntentForPackage("com.google.android.apps.nbu.paisa.user");
+                if (launch == null) {
+                    deliver(callback, false, false, false, "Google Pay is phone mein installed nahi hai.");
+                    return;
+                }
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(launch);
+            } catch (Exception e) {
+                Log.e(TAG, "GPay launch failed", e);
+                deliver(callback, false, false, false, "Google Pay kholne mein dikkat aayi.");
+                return;
+            }
+
+            speakUpdate("Google Pay khol rahi hoon. Kripya phone unlock rakhein.");
+
+            new Thread(() -> {
+                try {
+                    VoiceAccessibilityService acc;
+                    // Wait for GPay to open
+                    for (int i = 0; i < 12; i++) {
+                        Thread.sleep(1000);
+                        acc = VoiceAccessibilityService.getInstance();
+                        if (acc != null && acc.getRootInActiveWindow() != null) {
+                            CharSequence pkg = acc.getRootInActiveWindow().getPackageName();
+                            if (pkg != null && "com.google.android.apps.nbu.paisa.user".equals(pkg.toString())) {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Step 1: tap "Pay contacts" / "Pay phone number" or search bar
+                    for (int i = 0; i < 8; i++) {
+                        acc = VoiceAccessibilityService.getInstance();
+                        if (acc != null) {
+                            boolean tapped = false;
+                            tapped = acc.clickByText("Pay contacts") || tapped;
+                            tapped = acc.clickByText("Pay phone number") || tapped;
+                            tapped = acc.clickByText("Pay contact") || tapped;
+                            if (!tapped) {
+                                tapped = acc.clickByText("Search") || tapped;
+                            }
+                            if (tapped) {
+                                break;
+                            }
+                        }
+                        Thread.sleep(1000);
+                    }
+                    Thread.sleep(1500);
+
+                    // Step 2: input recipient phone/name into focused EditText
+                    acc = VoiceAccessibilityService.getInstance();
+                    if (acc != null) {
+                        acc.typeIntoFocusedField(phoneOrName);
+                    }
+                    Thread.sleep(1500);
+
+                    // tap matching contact result
+                    acc = VoiceAccessibilityService.getInstance();
+                    if (acc != null) {
+                        boolean tapped = acc.clickByText(phoneOrName);
+                        if (!tapped && !phoneOrName.equals(recipientLabel)) {
+                            acc.clickByText(recipientLabel);
+                        }
+                    }
+                    Thread.sleep(2000);
+
+                    // Step 3: tap "Pay"
+                    acc = VoiceAccessibilityService.getInstance();
+                    if (acc != null) {
+                        acc.clickByText("Pay");
+                    }
+                    Thread.sleep(1500);
+
+                    // enter amount into amount field
+                    acc = VoiceAccessibilityService.getInstance();
+                    if (acc != null) {
+                        acc.typeIntoFocusedField(amount);
+                    }
+                    Thread.sleep(1200);
+
+                    // tap proceed arrow / proceed button
+                    acc = VoiceAccessibilityService.getInstance();
+                    if (acc != null) {
+                        boolean tapped = acc.clickByText("Proceed");
+                        if (!tapped) tapped = acc.clickByText("Next");
+                        if (!tapped) tapped = acc.clickByText("Continue");
+                    }
+                    Thread.sleep(1500);
+
+                    // Strictly stop at UPI PIN screen
+                    speakUpdate("Amount bhar diya hai, ab suraksha ke liye apna UPI PIN khud daalein.");
+                    deliver(callback, true, false, false,
+                            "Amount bhar diya hai, ab suraksha ke liye apna UPI PIN khud daalein.");
+                } catch (Exception e) {
+                    Log.e(TAG, "GPay flow error", e);
+                    deliver(callback, false, false, false,
+                            "Google Pay mein dikkat aayi. Kripya khud check karein.");
+                }
+            }).start();
         });
     }
 
@@ -262,133 +460,33 @@ public class ActionExecutor {
         });
     }
 
-    // =========================================================================
-    // 2. GPAY UPI PAYMENT (Double Voice Confirmation, stops at UPI PIN screen)
-    // =========================================================================
-
-    public void requestGPayPayment(String payeeName, String upiId, String amountRupees, String note, ExecutionCallback callback) {
-        String cleanAmount = amountRupees != null ? amountRupees.replaceAll("[^0-9.]", "") : "";
-        if (cleanAmount.isEmpty()) {
-            deliver(callback, false, false, true, "Kitne rupaye bhejne hain? Kripya rakam bolein.");
-            return;
-        }
-        String safePayee = (payeeName != null && !payeeName.trim().isEmpty()) ? payeeName.trim() : "receiver";
-        String safeUpi = (upiId != null && !upiId.trim().isEmpty()) ? upiId.trim() : "";
-
-        pendingUpiRequest = new PendingUpiRequest(safePayee, safeUpi, cleanAmount, note != null ? note : "Voice Sathi Payment");
-        pendingConfirmation = PendingConfirmationType.UPI_FIRST_CONFIRM;
-
-        String confirmPrompt = "Kya aap " + safePayee + " ko " + cleanAmount
-                + " rupaye GPay se bhejna chahte hain? Pehli baar 'Haan' bolein.";
-        deliver(callback, true, false, true, confirmPrompt);
-    }
-
-    private void launchGPayUpiIntent(PendingUpiRequest req, ExecutionCallback callback) {
-        try {
-            Uri.Builder uriBuilder = new Uri.Builder()
-                    .scheme("upi")
-                    .authority("pay")
-                    .appendQueryParameter("pn", req.payeeName)
-                    .appendQueryParameter("am", req.amount)
-                    .appendQueryParameter("cu", "INR")
-                    .appendQueryParameter("tn", req.note);
-            if (!req.upiId.isEmpty()) {
-                uriBuilder.appendQueryParameter("pa", req.upiId);
-            }
-
-            Intent intent = new Intent(Intent.ACTION_VIEW, uriBuilder.build());
-            intent.setPackage("com.google.android.apps.nbu.paisa.user");
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-
-            if (intent.resolveActivity(context.getPackageManager()) == null) {
-                intent.setPackage(null); // Fallback to any installed UPI app
-            }
-            context.startActivity(intent);
-
-            // Auto-tap "Proceed to Pay" if visible, then stop safely at UPI PIN screen.
-            executor.execute(() -> {
-                try {
-                    Thread.sleep(2200);
-                    VoiceAccessibilityService acc = VoiceAccessibilityService.getInstance();
-                    if (acc != null) {
-                        acc.clickByText("Proceed to Pay");
-                    }
-                } catch (Exception ignored) {
-                }
-                deliver(callback, true, false, false,
-                        "GPay payment screen khol di hai. Suraksha ke liye ab apna UPI PIN khud daalein.");
-            });
-        } catch (Exception e) {
-            Log.e(TAG, "GPay launch failed", e);
-            deliver(callback, false, false, false, "GPay kholne mein dikkat aayi. Kripya check karein ki GPay installed hai.");
-        }
-    }
-
-    // =========================================================================
-    // 3. GROCERY PRICE COMPARISON (Blinkit & Zepto)
-    // =========================================================================
+    final ShoppingFlow shopping;
 
     public void compareGroceryPrices(String itemQuery, ExecutionCallback callback) {
-        if (itemQuery == null || itemQuery.trim().isEmpty()) {
-            deliver(callback, false, false, true, "Aapko kis saamaan ka daam compare karna hai?");
-            return;
-        }
-        String query = itemQuery.trim();
-        VoiceAccessibilityService acc = VoiceAccessibilityService.getInstance();
-        if (acc == null) {
-            deliver(callback, false, false, false, "Daam padhne ke liye Screen Reader service ON karein.");
-            return;
-        }
-
-        executor.execute(() -> {
-            speakUpdate("Main Blinkit aur Zepto par " + query + " ka daam check kar rahi hoon.");
-            String blinkitDump = "{}";
-            String zeptoDump = "{}";
-
-            try {
-                // 1. Open Blinkit search
-                Intent blinkitIntent = new Intent(Intent.ACTION_VIEW,
-                        Uri.parse("https://blinkit.com/s/?q=" + Uri.encode(query)));
-                blinkitIntent.setPackage("com.grofers.customerapp");
-                blinkitIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (blinkitIntent.resolveActivity(context.getPackageManager()) == null) {
-                    blinkitIntent.setPackage(null);
-                }
-                context.startActivity(blinkitIntent);
-                Thread.sleep(3000);
-                blinkitDump = acc.dumpScreenJson();
-
-                // 2. Open Zepto search
-                Intent zeptoIntent = new Intent(Intent.ACTION_VIEW,
-                        Uri.parse("https://www.zeptonow.com/search?query=" + Uri.encode(query)));
-                zeptoIntent.setPackage("com.zeptonow.app");
-                zeptoIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (zeptoIntent.resolveActivity(context.getPackageManager()) == null) {
-                    zeptoIntent.setPackage(null);
-                }
-                context.startActivity(zeptoIntent);
-                Thread.sleep(3000);
-                zeptoDump = acc.dumpScreenJson();
-            } catch (Exception e) {
-                Log.w(TAG, "Grocery deep link navigation error", e);
-            }
-
-            String prompt = "Compare grocery prices for '" + query + "' from Blinkit and Zepto screen dumps. "
-                    + "Speak like a warm Indian family member in 2 short, simple Hindi sentences with zero technical words, "
-                    + "telling which app is cheaper and asking which app to order from. "
-                    + "Return ONLY JSON: {\"reply_hindi\": \"...\"}\n\n"
-                    + "Blinkit Screen:\n" + blinkitDump + "\n\nZepto Screen:\n" + zeptoDump;
-
-            String reply = queryGeminiTextOnly(prompt);
-            deliver(callback, true, false, true, reply);
-        });
+        mainHandler.post(() -> shopping.begin(itemQuery, callback));
     }
-
-    // =========================================================================
     // 4. AI PHONE DOCTOR (Closed-Loop Self-Healing, max 6 steps)
     // =========================================================================
 
+    static boolean isDisplayIssue(String issue) {
+        return issue != null && issue.toLowerCase(Locale.ROOT).matches(
+                ".*(?:kaala ho gaya|kala ho gaya|brightness|kuchh? dikh nahi(?:n)? raha|काला हो गया|ब्राइटनेस|कुछ दिख नहीं रहा).*");
+    }
+
     public void diagnosePhoneHealth(String userIssue, ExecutionCallback callback) {
+        if (isDisplayIssue(userIssue)) {
+            int current = -1;
+            try {
+                current = Settings.System.getInt(context.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, -1);
+            } catch (RuntimeException unavailable) {
+                Log.w(TAG, "Cannot read screen brightness");
+            }
+            String level = current < 0 ? "" : "अभी स्क्रीन की रोशनी " + Math.round(current * 100f / 255) + " प्रतिशत है। ";
+            pendingDoctorIssue = "brightness";
+            pendingConfirmation = PendingConfirmationType.PHONE_DOCTOR_HEAL;
+            deliver(callback, true, false, true, level + "क्या मैं स्क्रीन की रोशनी 75 प्रतिशत कर दूँ?");
+            return;
+        }
         executor.execute(() -> {
             JSONObject health = DeviceStateCollector.collectDeviceSnapshot(context);
             String screenDump = VoiceAccessibilityService.isRunning()
@@ -408,6 +506,23 @@ public class ActionExecutor {
     }
 
     private void healPhoneAfterConfirmation(String issue, ExecutionCallback callback) {
+        if (isDisplayIssue(issue)) {
+            try {
+                if (!Settings.System.canWrite(context)) {
+                    context.startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                            Uri.parse("package:" + context.getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    deliver(callback, false, false, false, "सेटिंग बदलने की अनुमति देकर फिर बोलिए।");
+                    return;
+                }
+                boolean changed = Settings.System.putInt(context.getContentResolver(),
+                        Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                        && Settings.System.putInt(context.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 191);
+                deliver(callback, changed, false, false, changed ? "स्क्रीन की रोशनी 75 प्रतिशत कर दी।" : "रोशनी नहीं बदल पाई।");
+            } catch (RuntimeException unavailable) {
+                deliver(callback, false, false, false, "डिस्प्ले सेटिंग में रोशनी बढ़ाइए।");
+            }
+            return;
+        }
         executor.execute(() -> {
             speakUpdate("Theek hai, main phone ki settings check karke sudhar rahi hoon.");
             StringBuilder actionsTaken = new StringBuilder();
@@ -575,38 +690,8 @@ public class ActionExecutor {
                 .put("responseMimeType", "application/json")
                 .put("temperature", 0.2));
 
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(GEMINI_ENDPOINT + apiKey.trim());
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(20000);
-            conn.setDoOutput(true);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            int code = conn.getResponseCode();
-            InputStream stream = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
-            if (stream == null) {
-                return null;
-            }
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    sb.append(line);
-                }
-            }
-            return code >= 200 && code < 300 ? sb.toString() : null;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
-        }
+        return HybridIntentRouter.generate(body, 20000);
     }
-
     private JSONObject extractDecisionJson(String rawResponse) {
         if (rawResponse == null) {
             return null;
@@ -627,18 +712,24 @@ public class ActionExecutor {
         }
     }
 
-    private String resolveWhatsAppDigits(String contactOrPhone) {
+    private ResolvedContact resolveWhatsAppContact(String contactOrPhone) {
         if (contactOrPhone == null || contactOrPhone.trim().isEmpty()) {
             return null;
         }
         String digitsOnly = contactOrPhone.replaceAll("[^0-9]", "");
         if (digitsOnly.length() >= 10) {
-            return digitsOnly.length() == 10 ? "91" + digitsOnly : digitsOnly;
+            String normalized = digitsOnly.length() == 10 ? "91" + digitsOnly : digitsOnly;
+            return new ResolvedContact(contactOrPhone.trim(), normalized);
         }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
             return null;
         }
         String needle = contactOrPhone.trim().toLowerCase(Locale.ROOT);
+        if (needle.length() < 2) {
+            return null;
+        }
+
+        ResolvedContact wordMatch = null;
         try (Cursor cursor = context.getContentResolver().query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 new String[]{ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER},
@@ -647,20 +738,30 @@ public class ActionExecutor {
                 while (cursor.moveToNext()) {
                     String name = cursor.getString(0);
                     String num = cursor.getString(1);
-                    if (name != null && num != null && name.toLowerCase(Locale.ROOT).contains(needle)) {
-                        String clean = num.replaceAll("[^0-9]", "");
-                        if (clean.length() == 10) {
-                            return "91" + clean;
-                        }
-                        if (clean.length() > 10) {
-                            return clean;
+                    if (name == null || num == null) continue;
+                    String clean = num.replaceAll("[^0-9]", "");
+                    if (clean.length() < 10) continue;
+                    String formattedDigits = clean.length() == 10 ? "91" + clean : clean;
+                    String lowerName = name.trim().toLowerCase(Locale.ROOT);
+
+                    // Exact match wins immediately
+                    if (lowerName.equals(needle)) {
+                        return new ResolvedContact(name.trim(), formattedDigits);
+                    }
+                    // Strong whole-word match (never random weak substring)
+                    if (wordMatch == null && needle.length() >= 3) {
+                        for (String token : lowerName.split("\\s+")) {
+                            if (token.equals(needle)) {
+                                wordMatch = new ResolvedContact(name.trim(), formattedDigits);
+                                break;
+                            }
                         }
                     }
                 }
             }
         } catch (Exception ignored) {
         }
-        return null;
+        return wordMatch;
     }
 
     private void speakUpdate(String text) {
@@ -684,7 +785,270 @@ public class ActionExecutor {
         return false;
     }
 
+    private static final String WA = "com.whatsapp";
+    private static final String YT = "com.google.android.youtube";
+    private static final String VI = "com.mventus.selfcare.activity";
+    private volatile long localExpiry;
+    private volatile String forwardTarget;
+    private volatile boolean closed;
+
+    void runLocalCommand(HybridIntentRouter.LocalCommand cmd, ExecutionCallback cb) {
+        switch (cmd.action) {
+            case OPEN_WHATSAPP_CHAT:
+            case WHATSAPP_VIDEO_CALL:
+                boolean video = cmd.action == HybridIntentRouter.LocalAction.WHATSAPP_VIDEO_CALL;
+                if (video && cmd.target.isEmpty()) {
+                    prompt(PendingConfirmationType.VIDEO_CONTACT, "किसे वीडियो कॉल करूँ? नाम बताइए।", cb);
+                } else openChat(cmd.target, video, cb);
+                break;
+            case SKIP_YT_AD:
+                boolean skipped = clickVisible(YT, null);
+                deliver(cb, skipped, false, false, skipped ? "Ad skip kar diya." :
+                        "यूट्यूब में स्किप बटन नहीं मिला। स्क्रीन सेवा चालू होनी चाहिए।");
+                break;
+            case CALL_FORWARDING:
+                requestForwarding(cmd.target, cb);
+                break;
+            case CHECK_VI_DATA:
+                executor.execute(() -> checkVi(cb));
+                break;
+        }
+    }
+
+    private void prompt(PendingConfirmationType type, String question, ExecutionCallback cb) {
+        localExpiry = android.os.SystemClock.elapsedRealtime() + 30000;
+        pendingConfirmation = type;
+        mainHandler.removeCallbacks(expirePrompt);
+        mainHandler.postDelayed(expirePrompt, 30000);
+        deliver(cb, true, false, true, question);
+    }
+
+    private final Runnable expirePrompt = this::cancelLocalPrompt;
+
+    void cancelLocalPrompt() {
+        if (pendingConfirmation == PendingConfirmationType.VIDEO_CONTACT ||
+                pendingConfirmation == PendingConfirmationType.FORWARD_CONFIRM) clearPendingConfirmation();
+    }
+
+    static String spokenNumber(String raw) {
+        String s = raw.toLowerCase(Locale.ROOT).replaceAll("[()+-]", " ").trim();
+        String[] words = {"zero|oh|shunya|शून्य|जीरो|ज़ीरो", "one|ek|एक", "two|do|दो",
+                "three|teen|तीन", "four|char|chaar|चार", "five|paanch|panch|पांच|पाँच",
+                "six|chhe|chhah|छह|छः", "seven|saat|सात", "eight|aath|आठ", "nine|nau|नौ"};
+        StringBuilder digits = new StringBuilder();
+        for (String token : s.split("\\s+")) {
+            int i = 0;
+            while (i < words.length && !token.matches(words[i])) i++;
+            if (i < 10) digits.append(i);
+            else for (char c : token.toCharArray()) {
+                int n = Character.digit(c, 10);
+                if (n < 0) return "";
+                digits.append(n);
+            }
+        }
+        return digits.toString();
+    }
+
+    static String international(String digits) {
+        if (digits.matches("0[6-9][0-9]{9}")) digits = digits.substring(1);
+        if (digits.length() == 10) return "91" + digits;
+        return digits.matches("[1-9][0-9]{10,14}") ? digits : "";
+    }
+
+    // Only one distinct phone number is acceptable. Never call the first partial match.
+    private ResolvedContact uniqueContact(String input) {
+        String digits = spokenNumber(input);
+        if (!digits.isEmpty()) {
+            String phone = international(digits);
+            return phone.isEmpty() ? null : new ResolvedContact(phone, phone);
+        }
+        if (input.isEmpty() || context.checkSelfPermission(Manifest.permission.READ_CONTACTS)
+                != PackageManager.PERMISSION_GRANTED) return null;
+        String name = input.trim().replaceFirst("^मामू?$", "Mamu");
+        ResolvedContact candidate = null;
+        try (Cursor c = context.getContentResolver().query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                new String[]{ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER},
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " = ? COLLATE NOCASE", new String[]{name}, null)) {
+            while (c != null && c.moveToNext()) {
+                String phone = international(spokenNumber(c.getString(1)));
+                if (phone.isEmpty() || candidate != null && !candidate.phoneDigits.equals(phone)) return null;
+                candidate = new ResolvedContact(c.getString(0), phone);
+            }
+        } catch (RuntimeException unavailable) { return null; }
+        return candidate;
+    }
+
+    private void openChat(String name, boolean video, ExecutionCallback cb) {
+        executor.execute(() -> {
+            ResolvedContact contact = uniqueContact(name);
+            if (contact == null) {
+                deliver(cb, false, false, false, "एक सही नंबर नहीं मिला। पूरा नाम या नंबर बोलिए।");
+                return;
+            }
+            try {
+                if (closed) return;
+                context.startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://api.whatsapp.com/send?phone=" + contact.phoneDigits))
+                        .setPackage(WA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                if (!video) {
+                    deliver(cb, true, false, false, contact.displayName + " की व्हाट्सऐप चैट खोल रहा हूँ।");
+                    return;
+                }
+                Thread.sleep(1800);
+                if (closed) return;
+                boolean clicked = clickVisible(WA, contact);
+                deliver(cb, clicked, false, false, clicked ? "वीडियो कॉल बटन दबाया।" :
+                        "चैट या वीडियो कॉल बटन की पुष्टि नहीं हुई। कॉल नहीं लगाई।");
+            } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+            catch (RuntimeException missing) { deliver(cb, false, false, false, "व्हाट्सऐप नहीं खुला।"); }
+        });
+    }
+
+    private void requestForwarding(String target, ExecutionCallback cb) {
+        executor.execute(() -> {
+            boolean off = target.equals("off");
+            if (off) forwardTarget = "off";
+            else {
+                ResolvedContact contact = uniqueContact(target);
+                if (contact == null || !contact.phoneDigits.matches("91[0-9]{10}")) {
+                    deliver(cb, false, false, false, "फॉरवर्डिंग के लिए एक सही दस अंकों का नंबर बताइए।");
+                    return;
+                }
+                forwardTarget = contact.phoneDigits.substring(2);
+            }
+            if (closed) return;
+            prompt(PendingConfirmationType.FORWARD_CONFIRM, off ?
+                    "सभी कॉल की फॉरवर्डिंग बंद करने का अनुरोध भेजूँ? हाँ या नहीं बोलिए।" :
+                    "आपकी सभी आने वाली कॉल " + forwardTarget.replaceAll(".", "$0 ") +
+                    "पर जाएँगी। क्या इस नंबर पर फॉरवर्ड करूँ? हाँ या नहीं बोलिए।", cb);
+        });
+    }
+
+    private void sendForwarding(String number, ExecutionCallback cb) {
+        if (context.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            deliver(cb, false, false, false, "फोन कॉल की अनुमति नहीं है।");
+            return;
+        }
+        try {
+            Uri code = "off".equals(number) ? Uri.parse("tel:%23%2321%23")
+                    : Uri.parse("tel:*21*" + number + Uri.encode("#"));
+            context.startActivity(new Intent(Intent.ACTION_CALL, code).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            deliver(cb, true, false, false, "फोन ऐप को अनुरोध भेजा है। सिम कंपनी का जवाब जाँचें।");
+        } catch (RuntimeException denied) {
+            deliver(cb, false, false, false, "अनुरोध नहीं भेज सकी। फोन की कॉल सेटिंग देखें।");
+        }
+    }
+
+    private boolean clickVisible(String pkg, ResolvedContact contact) {
+        try {
+            VoiceAccessibilityService service = VoiceAccessibilityService.getInstance();
+            AccessibilityNodeInfo root = service == null ? null : service.getRootInActiveWindow();
+            if (root == null || !pkg.contentEquals(String.valueOf(root.getPackageName()))) return false;
+            Rect screen = new Rect();
+            root.getBoundsInScreen(screen);
+            boolean video = contact != null, identity = !video;
+            AccessibilityNodeInfo button = null;
+            ArrayList<AccessibilityNodeInfo> queue = new ArrayList<>();
+            queue.add(root);
+            for (int i = 0; i < queue.size() && i < 350; i++) {
+                AccessibilityNodeInfo node = queue.get(i);
+                if (node == null || !pkg.contentEquals(String.valueOf(node.getPackageName()))) continue;
+                for (int j = 0; j < node.getChildCount() && queue.size() < 350; j++) queue.add(node.getChild(j));
+                if (!node.isVisibleToUser() || node.isEditable() || node.isPassword()) continue;
+                Rect box = new Rect();
+                node.getBoundsInScreen(box);
+                if (video && (box.isEmpty() || box.centerY() > screen.top + screen.height()/5)) continue;
+                for (CharSequence label : new CharSequence[]{node.getText(), node.getContentDescription()}) {
+                    if (label == null) continue;
+                    String value = label.toString().trim();
+                    if (video && (value.equalsIgnoreCase(contact.displayName) ||
+                            international(spokenNumber(value)).equals(contact.phoneDigits))) identity = true;
+                    if (!value.matches(video ? "(?i)(?:start |make )?video call(?:,? button| with .+)?" :
+                            "(?i)skip(?: ads?)?(?:,? button)?|विज्ञापन छोड़ें|स्किप करें")) continue;
+                    AccessibilityNodeInfo target = node;
+                    for (int depth=0; target != null && !target.isClickable() && depth<3; depth++)
+                        target = target.getParent();
+                    if (target == null || !target.isClickable() || !target.isEnabled() || !target.isVisibleToUser()
+                            || !pkg.contentEquals(String.valueOf(target.getPackageName()))) continue;
+                    if (ShoppingList.BLOCK.matcher(target.getText() + " " + target.getContentDescription()).find()) return false;
+                    if (button != null && !button.equals(target)) return false;
+                    button = target;
+                }
+            }
+            AccessibilityNodeInfo current = service.getRootInActiveWindow();
+            return !closed && identity && button != null && current != null && current.getWindowId() == root.getWindowId()
+                    && pkg.contentEquals(String.valueOf(current.getPackageName())) && button.refresh()
+                    && button.isVisibleToUser() && button.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        } catch (RuntimeException unavailable) { return false; }
+    }
+
+    private Intent viIntent() {
+        PackageManager pm = context.getPackageManager();
+        Intent launch = pm.getLaunchIntentForPackage(VI);
+        if (launch != null) return launch;
+        for (android.content.pm.ApplicationInfo app : pm.getInstalledApplications(0)) {
+            String label = pm.getApplicationLabel(app).toString().trim();
+            if (label.matches("(?i)vi(?:\\s*[-:–].*| app| india| vodafone idea)?")) {
+                launch = pm.getLaunchIntentForPackage(app.packageName);
+                if (launch != null) return launch;
+            }
+        }
+        return null;
+    }
+
+    static String balance(String text) {
+        String amount = "(?<![0-9.])([0-9]{1,6}(?:\\.[0-9]{1,3})?)\\s*(GB|MB)\\b";
+        String remaining = "(?:data\\s+(?:left|balance|remaining|available)|remaining(?:\\s+data)?|available data|balance data|left|डेटा शेष|बाकी|बचा(?: है)?)";
+        String gap = "\\s*[:\\-–,]?\\s*";
+        String found = null;
+        for (String pattern : new String[]{amount + gap + remaining, remaining + gap + amount}) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(pattern, java.util.regex.Pattern.CASE_INSENSITIVE)
+                    .matcher(text);
+            while (m.find()) {
+                String value = m.group(1) + (m.group(2).equalsIgnoreCase("GB") ? " जीबी" : " एमबी");
+                if (found != null && !found.equals(value)) return null;
+                found = value;
+            }
+        }
+        return found;
+    }
+
+    private void checkVi(ExecutionCallback cb) {
+        try {
+            Intent intent = viIntent();
+            if (intent == null || intent.getComponent() == null) {
+                deliver(cb, false, false, false, "वी आई ऐप नहीं मिला।");
+                return;
+            }
+            String pkg = intent.getComponent().getPackageName();
+            if (closed) return;
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            Thread.sleep(3500);
+            if (closed) return;
+            VoiceAccessibilityService acc = VoiceAccessibilityService.getInstance();
+            JSONObject snapshot = acc == null ? null : new JSONObject(acc.dumpScreenJson());
+            if (snapshot != null && pkg.equals(snapshot.optString("package"))) {
+                StringBuilder labels = new StringBuilder();
+                JSONArray entries = snapshot.getJSONArray("elements");
+                for (int i=0; i<entries.length(); i++) {
+                    JSONObject row = entries.getJSONObject(i);
+                    if (row.optBoolean("editable")) continue;
+                    labels.append(row.optString("text")).append(' ').append(row.optString("desc")).append(' ');
+                }
+                String left = balance(labels.toString());
+                if (left != null) {
+                    deliver(cb, true, false, false, "आपका " + left + " डेटा बचा है।");
+                    return;
+                }
+            }
+        } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return; }
+        catch (Exception unreadable) { /* Never guess a plan allowance as remaining data. */ }
+        deliver(cb, false, false, false, "बचा डेटा नहीं पढ़ पाई। वी आई का होम पेज और स्क्रीन सेवा जाँचें।");
+    }
+
     public void shutdown() {
+        closed = true;
+        shopping.shutdown();
         clearPendingConfirmation();
         executor.shutdownNow();
     }

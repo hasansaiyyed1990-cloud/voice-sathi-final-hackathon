@@ -3,6 +3,7 @@ package com.voicesathi.ai;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -13,6 +14,8 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
@@ -26,10 +29,15 @@ public class VoiceAccessibilityService extends AccessibilityService {
     private static final String TAG = "VoiceAccessibilitySvc";
     private static final int MAX_NODES = 80;
     private static final String[] SAFETY_BLOCKLIST = {
-            "delete", "factory reset", "format", "uninstall"
+            "delete", "reset", "format", "uninstall"
     };
 
+    public interface GalleryTouchListener {
+        void onGalleryItemTouched(Rect bounds, String description);
+    }
+
     private static volatile VoiceAccessibilityService instance;
+    private volatile GalleryTouchListener galleryTouchListener;
 
     public static VoiceAccessibilityService getInstance() {
         return instance;
@@ -37,6 +45,10 @@ public class VoiceAccessibilityService extends AccessibilityService {
 
     public static boolean isRunning() {
         return instance != null;
+    }
+
+    public void setGalleryTouchListener(GalleryTouchListener listener) {
+        this.galleryTouchListener = listener;
     }
 
     @Override
@@ -47,7 +59,29 @@ public class VoiceAccessibilityService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // Screen state is queried on demand by ActionExecutor and HybridIntentRouter.
+        GalleryTouchListener listener = this.galleryTouchListener;
+        if (listener == null || event == null) {
+            return;
+        }
+        int type = event.getEventType();
+        if (type != AccessibilityEvent.TYPE_VIEW_CLICKED && type != AccessibilityEvent.TYPE_VIEW_SELECTED) {
+            return;
+        }
+        CharSequence pkg = event.getPackageName();
+        if (pkg != null && getPackageName().equals(pkg.toString())) {
+            return;
+        }
+        AccessibilityNodeInfo source = event.getSource();
+        if (source != null) {
+            Rect bounds = new Rect();
+            source.getBoundsInScreen(bounds);
+            CharSequence desc = source.getContentDescription();
+            CharSequence text = source.getText();
+            String label = desc != null ? desc.toString() : (text != null ? text.toString() : "");
+            if (bounds.width() >= 100 && bounds.height() >= 100) {
+                listener.onGalleryItemTouched(bounds, label);
+            }
+        }
     }
 
     @Override
@@ -156,26 +190,31 @@ public class VoiceAccessibilityService extends AccessibilityService {
             return false;
         }
 
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
-            return false;
-        }
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) {
+                return false;
+            }
 
-        String trimmed = target.trim();
-        String needle = trimmed.toLowerCase(Locale.ROOT);
+            String trimmed = target.trim();
+            String needle = trimmed.toLowerCase(Locale.ROOT);
 
-        List<AccessibilityNodeInfo> exactMatches = root.findAccessibilityNodeInfosByText(trimmed);
-        if (exactMatches != null) {
-            for (AccessibilityNodeInfo node : exactMatches) {
-                if (!isNodeSafeToClick(node)) {
-                    continue;
-                }
-                if (performClickUpTree(node)) {
-                    return true;
+            List<AccessibilityNodeInfo> exactMatches = root.findAccessibilityNodeInfosByText(trimmed);
+            if (exactMatches != null) {
+                for (AccessibilityNodeInfo node : exactMatches) {
+                    if (!isNodeSafeToClick(node)) {
+                        continue;
+                    }
+                    if (performClickUpTree(node)) {
+                        return true;
+                    }
                 }
             }
+            return searchAndClick(root, needle);
+        } catch (Exception e) {
+            Log.w(TAG, "clickByText safe guard caught exception", e);
+            return false;
         }
-        return searchAndClick(root, needle);
     }
 
     private boolean isBlockedActionText(String text) {
@@ -245,20 +284,25 @@ public class VoiceAccessibilityService extends AccessibilityService {
         if (text == null) {
             return false;
         }
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) {
+                return false;
+            }
+            AccessibilityNodeInfo target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (target == null || !target.isEditable()) {
+                target = findFirstEditable(root);
+            }
+            if (target == null) {
+                return false;
+            }
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        } catch (Exception e) {
+            Log.w(TAG, "typeIntoFocusedField safe guard caught exception", e);
             return false;
         }
-        AccessibilityNodeInfo target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-        if (target == null || !target.isEditable()) {
-            target = findFirstEditable(root);
-        }
-        if (target == null) {
-            return false;
-        }
-        Bundle args = new Bundle();
-        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
-        return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
     }
 
     private AccessibilityNodeInfo findFirstEditable(AccessibilityNodeInfo node) {
@@ -321,6 +365,49 @@ public class VoiceAccessibilityService extends AccessibilityService {
             }
         }
         return false;
+    }
+
+    public boolean tapAt(float x, float y) {
+        Path tapPath = new Path();
+        tapPath.moveTo(x, y);
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        builder.addStroke(new GestureDescription.StrokeDescription(tapPath, 0, 80));
+        return dispatchGesture(builder.build(), null, null);
+    }
+
+    /**
+     * Finds visible thumbnail bounds in a Gallery-like grid, sorted top-to-bottom, left-to-right.
+     */
+    public List<Rect> findVisibleThumbnailBounds() {
+        List<Rect> boundsList = new ArrayList<>();
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) {
+                return boundsList;
+            }
+            collectThumbnailBounds(root, boundsList);
+            boundsList.sort(Comparator.<Rect>comparingInt(r -> r.top / 40).thenComparingInt(r -> r.left));
+        } catch (Exception e) {
+            Log.w(TAG, "findVisibleThumbnailBounds safe guard caught exception", e);
+        }
+        return boundsList;
+    }
+
+    private void collectThumbnailBounds(AccessibilityNodeInfo node, List<Rect> out) {
+        if (node == null || out.size() >= 30) {
+            return;
+        }
+        if (node.isClickable() && node.isVisibleToUser()) {
+            Rect rect = new Rect();
+            node.getBoundsInScreen(rect);
+            if (rect.width() >= 120 && rect.height() >= 120 && rect.width() <= 600 && rect.height() <= 650) {
+                out.add(rect);
+                return;
+            }
+        }
+        for (int i = 0; i < node.getChildCount() && out.size() < 30; i++) {
+            collectThumbnailBounds(node.getChild(i), out);
+        }
     }
 
     public boolean scrollDown() {

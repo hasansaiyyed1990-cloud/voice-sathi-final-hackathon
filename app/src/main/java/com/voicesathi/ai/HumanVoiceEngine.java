@@ -33,8 +33,8 @@ public class HumanVoiceEngine {
     private TextToSpeech tts;
     private volatile boolean isInitialized = false;
     private volatile boolean isSpeaking = false;
-    private SpeechDoneCallback pendingCallback;
-    private String pendingUtteranceId;
+    private volatile SpeechDoneCallback pendingCallback;
+    private volatile String pendingUtteranceId;
 
     public HumanVoiceEngine(Context context) {
         if (context == null) {
@@ -54,23 +54,27 @@ public class HumanVoiceEngine {
             tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                 @Override
                 public void onStart(String utteranceId) {
+                    if (!utteranceId.equals(pendingUtteranceId)) return;
                     isSpeaking = true;
                 }
 
                 @Override
                 public void onDone(String utteranceId) {
+                    if (!utteranceId.equals(pendingUtteranceId)) return;
                     isSpeaking = false;
                     notifySpeechDone(utteranceId);
                 }
 
                 @Override
                 public void onError(String utteranceId) {
+                    if (!utteranceId.equals(pendingUtteranceId)) return;
                     isSpeaking = false;
                     notifySpeechDone(utteranceId);
                 }
 
                 @Override
                 public void onError(String utteranceId, int errorCode) {
+                    if (!utteranceId.equals(pendingUtteranceId)) return;
                     isSpeaking = false;
                     notifySpeechDone(utteranceId);
                 }
@@ -191,6 +195,7 @@ public class HumanVoiceEngine {
             Bundle params = new Bundle();
             params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId);
 
+            isSpeaking = true;
             int result = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId);
             if (result == TextToSpeech.ERROR) {
                 isSpeaking = false;

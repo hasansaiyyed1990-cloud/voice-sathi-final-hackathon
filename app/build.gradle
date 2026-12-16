@@ -7,7 +7,10 @@ def localPropertiesFile = rootProject.file('local.properties')
 if (localPropertiesFile.exists()) {
     localPropertiesFile.withInputStream { localProperties.load(it) }
 }
-def geminiApiKey = localProperties.getProperty('GEMINI_API_KEY') ?: project.findProperty('GEMINI_API_KEY') ?: ''
+def geminiApiKey = localProperties.getProperty('GEMINI_API_KEY', '').trim()
+if (!geminiApiKey || geminiApiKey == 'PASTE_YOUR_AIzaSy_KEY_HERE') {
+    geminiApiKey = project.findProperty('GEMINI_API_KEY') ?: localProperties.getProperty('GEMINI_VERIFIED_KEY', '')
+}
 
 android {
     namespace 'com.voicesathi.ai'
@@ -45,4 +48,8 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'com.google.android.material:material:1.12.0'
     implementation 'androidx.core:core:1.13.1'
+
+    // On-device ML Kit Image Labeling & Text Recognition (OCR) for Smart Gallery Vision
+    implementation 'com.google.mlkit:image-labeling:17.0.9'
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
 }

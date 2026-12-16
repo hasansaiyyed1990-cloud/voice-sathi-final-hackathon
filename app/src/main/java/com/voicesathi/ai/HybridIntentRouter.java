@@ -27,7 +27,6 @@ import androidx.core.content.ContextCompat;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -44,7 +43,7 @@ import java.util.concurrent.Executors;
  * HybridIntentRouter combines:
  * 1) Offline Local Fast-Path (<300ms, no internet required) for Torch, Volume,
  *    Battery, Time/Date, Direct Contact Call, and Emergency SOS.
- * 2) Cloud Gemini Path (gemini-2.5-flash) for WhatsApp, GPay, Blinkit/Zepto,
+ * 2) Cloud Gemini Path (gemini-2.5-flash) for WhatsApp, Blinkit/Zepto,
  *    Screen reading, Camera reading, and AI Phone Doctor troubleshooting.
  */
 public class HybridIntentRouter {
@@ -73,6 +72,8 @@ public class HybridIntentRouter {
 
     private final Context context;
     private final ActionExecutor actionExecutor;
+    private final OfflineApps offlineApps;
+    private final SmartGalleryShareManager galleryShareManager;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean isTorchOn = false;
@@ -81,6 +82,57 @@ public class HybridIntentRouter {
     public HybridIntentRouter(Context context, HumanVoiceEngine voiceEngine) {
         this.context = context.getApplicationContext();
         this.actionExecutor = new ActionExecutor(this.context, voiceEngine);
+        this.offlineApps = new OfflineApps(this.context);
+        this.galleryShareManager = new SmartGalleryShareManager(this.context, voiceEngine);
+    }
+
+    boolean shoppingActive() { return actionExecutor.shopping.active(); }
+    boolean shoppingWaiting() { return actionExecutor.shopping.waiting(); }
+    void cancelShopping() { actionExecutor.shopping.reset(); }
+
+    enum LocalAction { OPEN_WHATSAPP_CHAT, WHATSAPP_VIDEO_CALL, SKIP_YT_AD, CALL_FORWARDING, CHECK_VI_DATA }
+    static final class LocalCommand {
+        final LocalAction action;
+        final String target;
+        LocalCommand(LocalAction action, String target) {
+            this.action = action;
+            this.target = target;
+        }
+    }
+
+    static LocalCommand parseLocalCommand(String raw) {
+        String s = raw.toLowerCase(Locale.ROOT).replaceAll("[।.!?]+$", "")
+                .replaceAll("whats ?app|व्हाट्सएप|व्हाट्सऐप|वॉट्सऐप|वाट्सएप", "whatsapp")
+                .replace("वीडियो कॉल", "video call").replace("चैट", "chat")
+                .replaceAll("कॉल फॉरवर्डिंग|कॉल फॉरवर्ड|call forward(?:ing)?", "call forwarding")
+                .replaceAll("यूट्यूब|you tube", "youtube").replaceAll("एड|ऐड|विज्ञापन", "ad")
+                .replace("स्किप", "skip").replaceAll("खोलो|खोल|ओपन", "open")
+                .replaceAll("\\s+", " ").trim().replaceFirst("^please ", "");
+        if (s.matches("(?:youtube(?: par| पर)? )?(?:ads? (?:skip|hata|हटा|हटाओ)|skip ads?)(?: kar| karo| kar do| कर| करो| कर दो| do| दो)?"))
+            return new LocalCommand(LocalAction.SKIP_YT_AD, "");
+        if (s.matches("(?:(?:vi|वीआई|वी आई|वोडाफोन)(?: app| ऐप)?(?: me| mein| में| par| पर)? )?(?:mera |मेरा )?(?:data|डेटा) (?:check(?: kar| karo| kar do)?|चेक(?: कर| करो| कर दो)?|kitna bacha(?: hai)?|कितना बचा(?: है)?)"))
+            return new LocalCommand(LocalAction.CHECK_VI_DATA, "");
+        if (s.contains("call forwarding")) {
+            if (s.matches("call forwarding (?:band|off|बंद|ऑफ)(?: kar| karo| kar do| कर| करो| कर दो)?"))
+                return new LocalCommand(LocalAction.CALL_FORWARDING, "off");
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "^(.+?) (?:par|pe|पर|पे) call forwarding(?: on)?(?: kar| karo| kar do| कर| करो| कर दो)$").matcher(s);
+            String target = m.matches() ? m.group(1).trim() : "";
+            return new LocalCommand(LocalAction.CALL_FORWARDING, target.equals("off") ? "" : target);
+        }
+        if (!s.contains("whatsapp")) return null;
+        if (s.contains("video call")) {
+            String name = s.replaceFirst("^(?:whatsapp(?: par| pe| पर| पे)? )?", "")
+                    .replaceFirst("(?: (?:ko|को))?(?: whatsapp(?: par| pe| पर| पे)?)? ?video call(?: kar| karo| kar do| laga| lagao| laga do| कर| करो| कर दो| लगा| लगाओ| लगा दो)?$", "")
+                    .trim();
+            if (name.contains("video call")) name = "";
+            return new LocalCommand(LocalAction.WHATSAPP_VIDEO_CALL, name);
+        }
+        if (s.matches("open .+ chat on whatsapp"))
+            return new LocalCommand(LocalAction.OPEN_WHATSAPP_CHAT, s.substring(5, s.indexOf(" chat on whatsapp")));
+        if (s.matches(".+ (?:ka|ki|का|की) whatsapp chat (?:khol|kholo|open)(?: do| दो)?"))
+            return new LocalCommand(LocalAction.OPEN_WHATSAPP_CHAT, s.split(" (?:ka|ki|का|की) whatsapp chat ")[0]);
+        return null;
     }
 
     public void route(String userSpeech, RouteCallback callback) {
@@ -93,10 +145,47 @@ public class HybridIntentRouter {
 
         String normalized = userSpeech.trim().toLowerCase(Locale.ROOT);
 
-        // 0. Pending multi-turn voice confirmations (GPay double confirm / Phone Doctor "Haan")
+        ActionExecutor.ExecutionCallback shoppingResult = (ok, danger, follow, speech) ->
+                deliverResult(callback, new RouteResult(speech, ok, danger, follow));
+        if (shoppingActive()) {
+            actionExecutor.shopping.reply(userSpeech, shoppingResult);
+            return;
+        }
+        if (ShoppingList.BLOCK.matcher(normalized).find()) {
+            actionExecutor.cancelLocalPrompt();
+            deliverResult(callback, new RouteResult("यह काम सुरक्षा के लिए रोका गया।", false, true, false));
+            return;
+        }
+
+        // 0. Pending multi-turn voice confirmations (Gallery Share / Phone Doctor)
+        if (galleryShareManager.isActiveWorkflow()) {
+            galleryShareManager.handleActiveWorkflowSpeech(userSpeech.trim(), (success, isDanger, expectFollowUp, msg) ->
+                    deliverResult(callback, new RouteResult(msg, success, isDanger, expectFollowUp)));
+            return;
+        }
+
         if (actionExecutor.hasPendingConfirmation()) {
             actionExecutor.handleConfirmationResponse(userSpeech.trim(), (success, isDanger, expectFollowUp, msg) ->
                     deliverResult(callback, new RouteResult(msg, success, isDanger, expectFollowUp)));
+            return;
+        }
+
+        LocalCommand local = parseLocalCommand(userSpeech);
+        if (local != null) {
+            actionExecutor.runLocalCommand(local, shoppingResult);
+            return;
+        }
+        if (ActionExecutor.isDisplayIssue(normalized)) {
+            actionExecutor.diagnosePhoneHealth(userSpeech, shoppingResult);
+            return;
+        }
+        if (!containsAny(normalized, "bachao", "madad karo", "emergency", "sos", "khatra")
+                && offlineApps.handle(normalized, shoppingResult)) return;
+
+        if (ShoppingList.COMMAND.matcher(normalized).find()
+                && !normalized.matches("(?iu).*(whatsapp|व्हाट्सएप|message|भेजो|bhejo|gpay|upi|payment).*")
+                && !normalized.matches("(?iu).*(open|kholo|खोलो|खोल दो).*")) {
+            actionExecutor.compareGroceryPrices(userSpeech, shoppingResult);
             return;
         }
 
@@ -107,7 +196,7 @@ public class HybridIntentRouter {
             return;
         }
 
-        // 2. Specialized ActionExecutor Flows (Mom Essentials, GPay, Blinkit/Zepto, Phone Doctor, Camera)
+        // 2. Specialized ActionExecutor Flows (Mom Essentials, Blinkit/Zepto, Phone Doctor, Camera)
         if (tryActionExecutorFlow(normalized, userSpeech.trim(), callback)) {
             return;
         }
@@ -146,7 +235,7 @@ public class HybridIntentRouter {
         }
 
         // Flashlight / Torch
-        if (containsAny(normalized, "torch", "flashlight", "flash light", "light jala", "batti jala", "light band", "batti band")) {
+        if (containsAny(normalized, "torch", "flashlight", "flash light", "light jala", "batti jala", "light band", "batti band", "टॉर्च")) {
             boolean turnOn = !containsAny(normalized, "off", "band", "bujha") && (containsAny(normalized, "on", "jala", "chalu") || !isTorchOn);
             return toggleFlashlight(turnOn);
         }
@@ -287,12 +376,16 @@ public class HybridIntentRouter {
     }
 
     private String findPhoneNumberByName(String nameQuery) {
-        String lowerQuery = nameQuery.toLowerCase(Locale.ROOT);
+        if (nameQuery == null || nameQuery.trim().length() < 2) {
+            return null;
+        }
+        String lowerQuery = nameQuery.trim().toLowerCase(Locale.ROOT);
         Uri uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI;
         String[] projection = {
                 ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
                 ContactsContract.CommonDataKinds.Phone.NUMBER
         };
+        String wordMatchNumber = null;
         try (Cursor cursor = context.getContentResolver().query(uri, projection, null, null, null)) {
             if (cursor == null) {
                 return null;
@@ -300,15 +393,26 @@ public class HybridIntentRouter {
             while (cursor.moveToNext()) {
                 String displayName = cursor.getString(0);
                 String number = cursor.getString(1);
-                if (displayName != null && number != null
-                        && displayName.toLowerCase(Locale.ROOT).contains(lowerQuery)) {
+                if (displayName == null || number == null) {
+                    continue;
+                }
+                String lowerName = displayName.trim().toLowerCase(Locale.ROOT);
+                if (lowerName.equals(lowerQuery)) {
                     return number.trim();
+                }
+                if (wordMatchNumber == null && lowerQuery.length() >= 3) {
+                    for (String token : lowerName.split("\\s+")) {
+                        if (token.equals(lowerQuery)) {
+                            wordMatchNumber = number.trim();
+                            break;
+                        }
+                    }
                 }
             }
         } catch (Exception e) {
             Log.e(TAG, "Contact query failed", e);
         }
-        return null;
+        return wordMatchNumber;
     }
 
     private RouteResult triggerEmergencySos() {
@@ -420,14 +524,14 @@ public class HybridIntentRouter {
 
     private void queryGeminiBrain(String userSpeech, RouteCallback callback) {
         String apiKey = BuildConfig.GEMINI_API_KEY;
-        if (apiKey == null || apiKey.trim().isEmpty()) {
+        if (apiKey == null || apiKey.trim().isEmpty() || apiKey.trim().equals("PASTE_YOUR_AIzaSy_KEY_HERE")) {
             deliverResult(callback, new RouteResult(
                     "Gemini API key set nahi hai. Kripya local.properties mein GEMINI_API_KEY daalein.",
                     false, false, false));
             return;
         }
 
-        HttpURLConnection conn = null;
+
         try {
             JSONObject screenSnapshot = new JSONObject();
             VoiceAccessibilityService acc = VoiceAccessibilityService.getInstance();
@@ -441,9 +545,12 @@ public class HybridIntentRouter {
                     + "Speak in simple, natural everyday Hindi with ZERO technical English jargon (never say JSON, API, accessibility, UI, permissions, settings dump, or error code). "
                     + "Detect scam/fraud risks (e.g., suspicious UPI PIN requests, fake KYC/lottery links, unknown collect requests) and set is_danger=true. "
                     + "Return ONLY valid JSON with keys: "
-                    + "{\"reply_hindi\": string, \"action\": \"NONE|OPEN_APP|CLICK_TEXT|TYPE_TEXT|SCROLL_FORWARD|SCROLL_DOWN|BACK|HOME|SCREENSHOT|QUICK_SETTINGS|SAVE_CONTACT|WHATSAPP_MSG|SHARE_SCREENSHOT|GPAY_PAY|COMPARE_GROCERY|PHONE_DOCTOR_FIX|READ_CAMERA\", "
-                    + "\"target\": string, \"is_danger\": boolean, \"expect_reply\": boolean}. "
-                    + "For SAVE_CONTACT use target 'Name|Phone'; for WHATSAPP_MSG use 'NameOrPhone|Message'; for GPAY_PAY use 'Payee|Amount'.";
+                    + "{\"reply_hindi\": string, \"action\": \"NONE|OPEN_APP|CLICK_TEXT|TYPE_TEXT|SCROLL_FORWARD|SCROLL_DOWN|BACK|HOME|SCREENSHOT|QUICK_SETTINGS|SAVE_CONTACT|WHATSAPP_MSG|SHARE_SCREENSHOT|COMPARE_GROCERY|PHONE_DOCTOR_FIX|READ_CAMERA\", "
+                    + "\"target\": string or shopping object, \"is_danger\": boolean, \"expect_reply\": boolean}. "
+                    + "For SAVE_CONTACT use target 'Name|Phone'; for WHATSAPP_MSG use 'NameOrPhone|Message'. "
+                    + "CRITICAL: If the user only asks to open/launch an app (e.g., 'WhatsApp kholo', 'open WhatsApp', 'YouTube kholo', 'GPay kholo'), "
+                    + "ALWAYS use action='OPEN_APP' with the Android package name (com.whatsapp, com.google.android.youtube, com.google.android.apps.nbu.paisa.user, com.grofers.customerapp, com.zeptoconsumerapp) and NEVER WHATSAPP_MSG. "
+                    + "Only use WHATSAPP_MSG when BOTH a clear recipient name AND message content are explicitly provided. " + ShoppingList.SCHEMA;
 
             String userPayload = "User speech: " + userSpeech
                     + "\nLive device state: " + deviceState.toString()
@@ -464,40 +571,34 @@ public class HybridIntentRouter {
             genConfig.put("temperature", 0.3);
             requestBody.put("generationConfig", genConfig);
 
-            URL url = new URL(GEMINI_ENDPOINT + apiKey.trim());
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
-            conn.setDoOutput(true);
-
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(requestBody.toString().getBytes(StandardCharsets.UTF_8));
-            }
-
-            int status = conn.getResponseCode();
-            InputStream stream = status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream();
-            String responseText = readStream(stream);
-
-            if (status < 200 || status >= 300) {
-                Log.e(TAG, "Gemini HTTP " + status + ": " + responseText);
-                deliverResult(callback, new RouteResult(
-                        "Abhi server se jawaab nahi mil pa raha hai. Thodi der baad koshish karein.",
-                        false, false, false));
-                return;
-            }
-
-            parseAndExecuteGeminiResponse(responseText, userSpeech, callback);
+            parseAndExecuteGeminiResponse(generate(requestBody, 22000), userSpeech, callback);
+        } catch (ApiFailure e) {
+            String message = e.status == 429 ? "अभी उपयोग की सीमा पूरी हो गई है। थोड़ी देर बाद कोशिश करें।"
+                    : e.status == 403 || e.status == 401 ? "एआई की अनुमति जाँचें।"
+                    : "एआई अनुरोध पूरा नहीं हुआ। कोड " + e.status;
+            deliverResult(callback, new RouteResult(message, false, false, false));
         } catch (Exception e) {
-            Log.e(TAG, "Gemini request failed", e);
-            deliverResult(callback, new RouteResult(
-                    "Kaam karne mein kuch samasya aayi. Kripya dobara bolein.",
-                    false, false, false));
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
+            Log.e("VoiceSathiAPI", "Gemini connection: " + e.getClass().getSimpleName());
+            deliverResult(callback, new RouteResult("कनेक्शन जाँचें। ऐप खोलने के लिए आप ऑफलाइन भी बोल सकते हैं।", false, false, false));
+        }
+    }
+    public static JSONObject parseCleanJson(String rawText) {
+        if (rawText == null) {
+            return null;
+        }
+        try {
+            String cleaned = rawText
+                    .replaceAll("(?i)```json", "")
+                    .replace("```", "")
+                    .trim();
+            int firstBrace = cleaned.indexOf('{');
+            int lastBrace = cleaned.lastIndexOf('}');
+            if (firstBrace >= 0 && lastBrace > firstBrace) {
+                cleaned = cleaned.substring(firstBrace, lastBrace + 1);
             }
+            return new JSONObject(cleaned);
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -517,7 +618,11 @@ public class HybridIntentRouter {
             }
 
             String jsonText = parts.getJSONObject(0).optString("text", "{}");
-            JSONObject decision = new JSONObject(jsonText);
+            JSONObject decision = parseCleanJson(jsonText);
+            if (decision == null) {
+                deliverResult(callback, new RouteResult("Jawaab samajhne mein dikkat aayi. Kripya phir se bolein.", false, false, false));
+                return;
+            }
 
             String reply = decision.optString("reply_hindi", "Ji, main madad karne ke liye taiyaar hoon.");
             String action = decision.optString("action", "NONE");
@@ -525,6 +630,10 @@ public class HybridIntentRouter {
             boolean isDanger = decision.optBoolean("is_danger", false);
             boolean expectReply = decision.optBoolean("expect_reply", false);
 
+            if (isDanger || ShoppingList.BLOCK.matcher(target).find()) {
+                deliverResult(callback, new RouteResult("सुरक्षा के लिए रुक गई।", false, true, false));
+                return;
+            }
             if (dispatchGeminiActionToExecutor(action, target, userSpeech, callback)) {
                 return;
             }
@@ -559,10 +668,7 @@ public class HybridIntentRouter {
                 actionExecutor.takeScreenshotAndShareToWhatsApp(execCallback);
                 return true;
             case "GPAY_PAY": {
-                String[] parts = target != null ? target.split("\\|", 2) : new String[0];
-                String payee = parts.length > 0 ? parts[0].trim() : "";
-                String amt = parts.length > 1 ? parts[1].replaceAll("[^0-9.]", "") : "";
-                actionExecutor.requestGPayPayment(payee, "", amt, "Voice Sathi Payment", execCallback);
+                execCallback.onComplete(false, false, false, "Payment ke liye naam, rakam aur bank ek saath boliye.");
                 return true;
             }
             case "COMPARE_GROCERY":
@@ -667,18 +773,73 @@ public class HybridIntentRouter {
         }
     }
 
-    private String readStream(InputStream stream) throws Exception {
-        if (stream == null) {
-            return "";
+    private static volatile boolean useLite;
+
+    static String generate(JSONObject body, int timeout) throws Exception {
+        String key = BuildConfig.GEMINI_API_KEY.trim();
+        if (key.isEmpty() || key.equals("PASTE_YOUR_AIzaSy_KEY_HERE")) throw new java.io.IOException("Key missing");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            boolean lite = useLite || attempt > 0;
+            String endpoint = lite ? GEMINI_ENDPOINT.replace("gemini-2.5-flash", "gemini-3.5-flash-lite") : GEMINI_ENDPOINT;
+            HttpURLConnection conn = (HttpURLConnection) new URL(endpoint + Uri.encode(key)).openConnection();
+            try {
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                conn.setConnectTimeout(Math.min(8000, timeout));
+                conn.setReadTimeout(timeout);
+                conn.setDoOutput(true);
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                int status = conn.getResponseCode();
+                String response = readStream(status == 200 ? conn.getInputStream() : conn.getErrorStream());
+                if (status == 200) return response;
+                String safe = response.replace(key, "[redacted]").replace(Uri.encode(key), "[redacted]");
+                for (int i = 0; i < Math.max(1, safe.length()); i += 1000)
+                    Log.e("VoiceSathiAPI", "HTTP " + status + " " + safe.substring(i, Math.min(i + 1000, safe.length())));
+                if (status == 404 && !lite && response.contains("gemini-2.5-flash")) {
+                    useLite = true;
+                    continue;
+                }
+                throw new ApiFailure(status);
+            } finally { conn.disconnect(); }
         }
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sb.append(line);
-            }
+        throw new ApiFailure(404);
+    }
+
+    private static final class ApiFailure extends java.io.IOException {
+        final int status;
+        ApiFailure(int code) { status = code; }
+    }
+
+    private static String readStream(InputStream stream) throws Exception {
+        if (stream == null) return "";
+        StringBuilder text = new StringBuilder();
+        try (InputStreamReader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
+            char[] buffer = new char[4096];
+            int count;
+            while ((count = reader.read(buffer)) != -1) text.append(buffer, 0, count);
         }
-        return sb.toString();
+        return text.toString();
+    }
+
+    private String[] parseGPayPaymentCommand(String rawSpeech) {
+        if (rawSpeech == null) {
+            return null;
+        }
+        String s = rawSpeech.trim();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "(?iu)(?:gpay|google\s*pay|upi)\\s+se\\s+(.+?)\\s+ko\\s+(\\d+)\\s*(?:rupaye|rs\\.?|rupay)?\\s*bhej").matcher(s);
+        if (m.find()) {
+            return new String[]{m.group(1).trim(), m.group(2).trim()};
+        }
+        m = java.util.regex.Pattern.compile(
+                "(?iu)(.+?)\\s+ko\\s+(\\d+)\\s*(?:rupaye|rs\\.?|rupay)?\\s*bhej").matcher(s);
+        if (m.find() && containsAny(s.toLowerCase(Locale.ROOT), "gpay", "google pay", "upi")) {
+            return new String[]{m.group(1).trim(), m.group(2).trim()};
+        }
+        return null;
     }
 
     private boolean containsAny(String haystack, String... needles) {
@@ -694,15 +855,17 @@ public class HybridIntentRouter {
         ActionExecutor.ExecutionCallback execCallback = (success, isDanger, expectFollowUp, msg) ->
                 deliverResult(callback, new RouteResult(msg, success, isDanger, expectFollowUp));
 
-        if (containsAny(normalized, "meri aankhein", "camera", "dawai", "medicine", "note padh", "bill padh", "yeh kya hai")) {
-            actionExecutor.readWorldWithCamera(rawSpeech, execCallback);
+
+
+        if (containsAny(normalized, "gallery", "photo", "pic", "tasveer", "aadhaar", "aadhar", "diwali")
+                && !containsAny(normalized, "meri aankhein", "camera")) {
+            galleryShareManager.handleGalleryRequest(rawSpeech, (success, isDanger, expectFollowUp, msg) ->
+                    deliverResult(callback, new RouteResult(msg, success, isDanger, expectFollowUp)));
             return true;
         }
 
-        if (containsAny(normalized, "blinkit", "zepto", "sasta", "compare", "daam", "bhav")) {
-            String item = rawSpeech.replaceAll("(?i)\\b(blinkit|zepto|par|mein|ka|ke|daam|bhav|compare|sasta|kahan|hai|batao|check|karo)\\b", " ")
-                    .replaceAll("\\s+", " ").trim();
-            actionExecutor.compareGroceryPrices(item, execCallback);
+        if (containsAny(normalized, "meri aankhein", "camera", "dawai", "medicine", "note padh", "bill padh", "yeh kya hai")) {
+            actionExecutor.readWorldWithCamera(rawSpeech, execCallback);
             return true;
         }
 
@@ -717,19 +880,26 @@ public class HybridIntentRouter {
         }
 
         if (containsAny(normalized, "gpay", "google pay", "upi", "paise bhej", "rupaye bhej")) {
-            String amount = rawSpeech.replaceAll("[^0-9]", "");
-            String payee = rawSpeech.replaceAll("(?i)\\b(gpay|google pay|upi|se|ko|paise|rupaye|bhej|bhejo|do|pay|karo|[0-9]+)\\b", " ")
-                    .replaceAll("\\s+", " ").trim();
-            actionExecutor.requestGPayPayment(payee, "", amount, "Voice Sathi Payment", execCallback);
+            String[] parsed = parseGPayPaymentCommand(rawSpeech);
+            if (parsed != null) {
+                actionExecutor.startGPayPayment(parsed[0], parsed[1], execCallback);
+                return true;
+            }
+            execCallback.onComplete(false, false, false,
+                    "Payment ke liye naam aur rakam boliye, jaise 'gpay se Rahul ko 500 bhej'.");
             return true;
         }
 
-        if (containsAny(normalized, "whatsapp")) {
-            String cleaned = rawSpeech.replaceAll("(?i)\\b(whatsapp|par|mein|ko|message|bhejo|bhej|do|likho)\\b", " ")
+        if (containsAny(normalized, "whatsapp") && containsAny(normalized, "message", "bhej", "bhejo", "likho", "bolo")) {
+            String cleaned = rawSpeech.replaceAll("(?i)\\b(whatsapp|par|mein|ko|message|bhejo|bhej|do|likho|bolo|ki)\\b", " ")
                     .replaceAll("\\s+", " ").trim();
             String[] parts = cleaned.split("\\s+", 2);
-            String contact = parts.length > 0 ? parts[0] : "";
-            String msg = parts.length > 1 ? parts[1] : "Namaste";
+            String contact = parts.length > 0 ? parts[0].trim() : "";
+            String msg = parts.length > 1 ? parts[1].trim() : "";
+            if (contact.isEmpty() || msg.isEmpty()) {
+                execCallback.onComplete(false, false, true, "Kisko aur kya message bhejna hai?");
+                return true;
+            }
             actionExecutor.sendWhatsAppMessage(contact, msg, execCallback);
             return true;
         }
@@ -745,8 +915,11 @@ public class HybridIntentRouter {
         return false;
     }
 
+
     public void shutdown() {
+        offlineApps.shutdown();
         stopAlarm();
+        galleryShareManager.shutdown();
         actionExecutor.shutdown();
         executor.shutdownNow();
     }

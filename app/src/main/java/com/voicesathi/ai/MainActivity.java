@@ -98,6 +98,9 @@ public class MainActivity extends AppCompatActivity {
         required.add(Manifest.permission.SEND_SMS);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             required.add(Manifest.permission.POST_NOTIFICATIONS);
+            required.add(Manifest.permission.READ_MEDIA_IMAGES);
+        } else {
+            required.add(Manifest.permission.READ_EXTERNAL_STORAGE);
         }
 
         List<String> missing = new ArrayList<>();

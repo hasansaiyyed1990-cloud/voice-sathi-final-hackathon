@@ -49,6 +49,9 @@ import java.util.Locale;
  */
 public class FloatingAssistantService extends Service {
 
+    private static volatile FloatingAssistantService instance;
+    public static FloatingAssistantService getInstance() { return instance; }
+
     private static final String TAG = "FloatingAssistantSvc";
     private static final String CHANNEL_ID = "voice_sathi_channel";
     private static final int NOTIFICATION_ID = 1001;
@@ -83,6 +86,7 @@ public class FloatingAssistantService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         createNotificationChannel();
         startForegroundWithMicrophone();
 
@@ -242,7 +246,35 @@ public class FloatingAssistantService extends Service {
         }
     }
 
+    private PaymentGuide payment;
+    private boolean commandBusy;
+    private int turn;
+
+    private void cancelShoppingTurn() {
+        turn++;
+        commandBusy = false;
+        isActiveCommandMode = false;
+        intentRouter.cancelShopping();
+        voiceEngine.stop();
+        destroyRecognizer();
+        updateOrbState(OrbState.IDLE, false);
+        scheduleRestartListening(750);
+    }
+
     private void onOrbTapped() {
+        if (intentRouter.shoppingActive()) {
+            cancelShoppingTurn();
+            return;
+        }
+        if (commandBusy && !voiceEngine.isSpeaking()) return;
+        if (commandBusy) {
+            turn++;
+            commandBusy = false;
+        }
+        if (payment != null) {
+            payment.tap();
+            return;
+        }
         if (voiceEngine != null && voiceEngine.isSpeaking()) {
             voiceEngine.stop();
         }
@@ -344,7 +376,7 @@ public class FloatingAssistantService extends Service {
     // -------------------------------------------------------------------------
 
     private void startListeningLoop() {
-        if (isDestroyed) {
+        if (isDestroyed || payment != null || commandBusy) {
             return;
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -356,7 +388,7 @@ public class FloatingAssistantService extends Service {
         }
 
         mainHandler.post(() -> {
-            if (isDestroyed || isListening) {
+            if (isDestroyed || isListening || payment != null || commandBusy || voiceEngine.isSpeaking()) {
                 return;
             }
             try {
@@ -366,7 +398,7 @@ public class FloatingAssistantService extends Service {
                         return;
                     }
                     speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
-                    speechRecognizer.setRecognitionListener(new AssistantRecognitionListener());
+                    speechRecognizer.setRecognitionListener(new AssistantRecognitionListener(speechRecognizer));
                 }
 
                 Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
@@ -374,6 +406,7 @@ public class FloatingAssistantService extends Service {
                 String lang = useEnglishFallback ? "en-IN" : "hi-IN";
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
+                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
                 intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
                 intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
 
@@ -411,9 +444,10 @@ public class FloatingAssistantService extends Service {
     private void destroyRecognizer() {
         try {
             if (speechRecognizer != null) {
-                speechRecognizer.cancel();
-                speechRecognizer.destroy();
+                SpeechRecognizer old = speechRecognizer;
                 speechRecognizer = null;
+                old.cancel();
+                old.destroy();
             }
         } catch (Exception ignored) {
         }
@@ -421,6 +455,8 @@ public class FloatingAssistantService extends Service {
     }
 
     private class AssistantRecognitionListener implements RecognitionListener {
+        private final SpeechRecognizer source;
+        AssistantRecognitionListener(SpeechRecognizer source) { this.source = source; }
         @Override
         public void onReadyForSpeech(Bundle params) {
         }
@@ -439,11 +475,17 @@ public class FloatingAssistantService extends Service {
 
         @Override
         public void onEndOfSpeech() {
+            if (source != speechRecognizer) return;
             isListening = false;
         }
 
         @Override
         public void onError(int error) {
+            if (source != speechRecognizer || commandBusy || payment != null) return;
+            if (intentRouter.shoppingWaiting()) {
+                cancelShoppingTurn();
+                return;
+            }
             isListening = false;
             if (isDestroyed) {
                 return;
@@ -459,17 +501,22 @@ public class FloatingAssistantService extends Service {
                 isActiveCommandMode = false;
                 updateOrbState(OrbState.IDLE, false);
             }
-            scheduleRestartListening(RESTART_LISTEN_DELAY_MS);
+            scheduleRestartListening(500L);
         }
 
         @Override
         public void onResults(Bundle results) {
+            if (source != speechRecognizer || commandBusy || payment != null || voiceEngine.isSpeaking()) return;
             isListening = false;
             ArrayList<String> matches = results != null
                     ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     : null;
 
             if (matches == null || matches.isEmpty()) {
+                if (intentRouter.shoppingWaiting()) {
+                    cancelShoppingTurn();
+                    return;
+                }
                 scheduleRestartListening(RESTART_LISTEN_DELAY_MS);
                 return;
             }
@@ -506,9 +553,11 @@ public class FloatingAssistantService extends Service {
                     // Wake word only -> greet and enter active command mode
                     isActiveCommandMode = true;
                     updateOrbState(OrbState.LISTENING, true);
+                    mainHandler.removeCallbacks(restartRunnable);
+                    destroyRecognizer();
                     voiceEngine.speak("Haan ji, boliye?", () -> {
                         if (!isDestroyed) {
-                            startListeningLoop();
+                            scheduleRestartListening(350L);
                         }
                     });
                 }
@@ -524,10 +573,29 @@ public class FloatingAssistantService extends Service {
     }
 
     private void processUserCommand(String commandText) {
+        if (payment != null) return;
+        PaymentRequest request = intentRouter.shoppingActive() ? null : PaymentRequest.parse(commandText);
+        if (request != null) {
+            payment = new PaymentGuide(this, request, () -> {
+                payment = null;
+                updateOrbState(OrbState.IDLE, false);
+                scheduleRestartListening(750);
+            });
+            isActiveCommandMode = false;
+            mainHandler.removeCallbacks(restartRunnable);
+            destroyRecognizer();
+            voiceEngine.stop();
+            payment.start();
+            return;
+        }
+        int currentTurn = ++turn;
+        commandBusy = true;
+        mainHandler.removeCallbacks(restartRunnable);
+        destroyRecognizer();
         updateOrbState(OrbState.PROCESSING, false);
 
         intentRouter.route(commandText, result -> {
-            if (isDestroyed) {
+            if (isDestroyed || payment != null || currentTurn != turn) {
                 return;
             }
             if (result.isDangerWarning) {
@@ -538,9 +606,17 @@ public class FloatingAssistantService extends Service {
                 updateOrbState(OrbState.IDLE, false);
             }
 
+            mainHandler.removeCallbacks(restartRunnable);
+            destroyRecognizer();
             voiceEngine.speak(result.spokenReply, () -> {
-                if (isDestroyed) {
+                if (isDestroyed || currentTurn != turn) {
                     return;
+                }
+                commandBusy = false;
+                if (intentRouter.shoppingWaiting()) {
+                    mainHandler.postDelayed(() -> {
+                        if (currentTurn == turn && intentRouter.shoppingWaiting()) cancelShoppingTurn();
+                    }, 14000);
                 }
                 if (result.expectFollowUp) {
                     isActiveCommandMode = true;
@@ -549,7 +625,7 @@ public class FloatingAssistantService extends Service {
                     isActiveCommandMode = false;
                     updateOrbState(OrbState.IDLE, false);
                 }
-                startListeningLoop();
+                scheduleRestartListening(350L);
             });
         });
     }
@@ -571,8 +647,46 @@ public class FloatingAssistantService extends Service {
                 .trim();
     }
 
+    public static void debugRoute(Context context, String command) {
+        if (command == null) return;
+        try {
+            context.startForegroundService(new Intent(context, FloatingAssistantService.class));
+        } catch (Exception e) {
+            Log.w(TAG, "debugRoute start service failed", e);
+        }
+        new Thread(() -> {
+            long deadline = System.currentTimeMillis() + 8000;
+            while (FloatingAssistantService.getInstance() == null && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(200); } catch (InterruptedException ignored) { }
+            }
+            FloatingAssistantService svc = FloatingAssistantService.getInstance();
+            if (svc != null) {
+                svc.processDebugCommand(command);
+            } else {
+                Log.e(TAG, "DEBUG_ROUTE: service instance not available");
+            }
+        }).start();
+    }
+
+    public void processDebugCommand(String command) {
+        Log.d(TAG, "DEBUG_ROUTE command: " + command);
+        if (intentRouter == null || voiceEngine == null) {
+            Log.e(TAG, "DEBUG_ROUTE: router/engine null");
+            return;
+        }
+        intentRouter.route(command, result -> {
+            Log.d(TAG, "DEBUG_ROUTE result: success=" + result.isSuccess
+                    + " followUp=" + result.expectFollowUp + " msg=" + result.spokenReply);
+            try {
+                voiceEngine.speak(result.spokenReply, null);
+            } catch (Exception ignored) { }
+        });
+    }
+
     @Override
     public void onDestroy() {
+        if (instance == this) instance = null;
+        if (payment != null) payment.close();
         isDestroyed = true;
         mainHandler.removeCallbacksAndMessages(null);
         stopGlowPulse();
