@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Voice Sathi AI</string>
+    <string name="accessibility_service_label">Voice Sathi Screen Assistant</string>
+    <string name="accessibility_service_description">Reads screen elements and performs voice-guided taps for Voice Sathi AI users.</string>
+    <string name="notification_channel_name">Voice Sathi Assistant</string>
+    <string name="notification_title">Voice Sathi AI is listening</string>
+    <string name="notification_text">Say "Sathi" or tap the glowing orb anytime for help.</string>
+    <string name="setup_title">Voice Sathi AI</string>
+    <string name="setup_subtitle">Aapka apna awaaz sathi. Permission dene ke baad orb hamesha screen par rahega.</string>
+    <string name="btn_grant_permissions">Grant Permissions &amp; Start Sathi</string>
+    <string name="btn_enable_accessibility">Enable Screen Reader Service</string>
+    <string name="orb_content_description">Voice Sathi AI Assistant Orb</string>
+</resources>

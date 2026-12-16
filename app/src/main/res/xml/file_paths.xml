@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- App cache: temporary screenshots saved before sharing -->
+    <cache-path
+        name="shared_cache"
+        path="." />
+
+    <!-- App external files: screenshots saved to shared storage area -->
+    <external-files-path
+        name="shared_external_files"
+        path="." />
+
+    <!-- App internal files: persistent screenshots -->
+    <files-path
+        name="shared_files"
+        path="." />
+
+</paths>
