@@ -51,6 +51,7 @@ public class FloatingAssistantService extends Service {
 
     private static volatile FloatingAssistantService instance;
     public static FloatingAssistantService getInstance() { return instance; }
+    public boolean isReady() { return intentRouter != null && voiceEngine != null; }
 
     private static final String TAG = "FloatingAssistantSvc";
     private static final String CHANNEL_ID = "voice_sathi_channel";
@@ -656,7 +657,10 @@ public class FloatingAssistantService extends Service {
         }
         new Thread(() -> {
             long deadline = System.currentTimeMillis() + 8000;
-            while (FloatingAssistantService.getInstance() == null && System.currentTimeMillis() < deadline) {
+            while (true) {
+                FloatingAssistantService svcCheck = FloatingAssistantService.getInstance();
+                if (svcCheck != null && svcCheck.isReady()) break;
+                if (System.currentTimeMillis() >= deadline) break;
                 try { Thread.sleep(200); } catch (InterruptedException ignored) { }
             }
             FloatingAssistantService svc = FloatingAssistantService.getInstance();
