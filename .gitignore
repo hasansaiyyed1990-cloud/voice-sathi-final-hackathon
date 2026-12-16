@@ -2,6 +2,11 @@
 .env
 .env.*
 local.properties
+*.log
+.cloud-attachments/
+*.pem
+*.p12
+google-services.json
 *.jks
 *.keystore
 

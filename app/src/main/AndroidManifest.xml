@@ -123,14 +123,6 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
-        <receiver
-            android:name=".DebugCommandReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.voicesathi.ai.DEBUG_COMMAND" />
-            </intent-filter>
-        </receiver>
-
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

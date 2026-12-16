@@ -1,58 +1,114 @@
-# Voice Sathi AI — Hands-Free Hindi Voice Assistant for Accessibility
+# Voice Sathi AI
 
-**Voice Sathi AI** is an Android accessibility-first, hands-free voice assistant built in Java for **illiterate, blind, elderly, and physically disabled users** who cannot navigate mobile apps manually.
+**A Hindi and Hinglish voice assistant for Android that helps people use the phone they already have.**
 
-It floats as a glowing, draggable AI orb over every app and combines an **offline sub-300ms fast-path** with **Google Gemini (`gemini-2.5-flash`)** and **on-device ML Kit Vision**, speaking back in warm, natural Indian Hindi.
+[Try the demo](docs/DEMO.md) · [Build the app](#build-and-install) · [Explore the code](#how-it-works) · [Privacy and limits](#privacy-and-limits)
 
----
+> **You** — “Sathi, screen kala ho gaya. Kuch dikh nahi raha.”
+>
+> **Voice Sathi** — “अभी स्क्रीन की रोशनी 2 प्रतिशत है। क्या मैं स्क्रीन की रोशनी 75 प्रतिशत कर दूँ?”
+>
+> **You** — “Haan.”
+>
+> **Voice Sathi** — “स्क्रीन की रोशनी 75 प्रतिशत कर दी।”
 
-## Core Architecture
+This is the Phone Doctor demo. The assistant reads the brightness setting, asks permission, and applies the change locally. Someone who cannot see the screen can recover without finding a slider or opening a menu.
 
-| Component | Role |
-| :--- | :--- |
-| **`FloatingAssistantService`** | Foreground Service (`microphone` + `SYSTEM_ALERT_WINDOW`) rendering a draggable glowing orb with color & haptic feedback (`Blue` listening, `Amber` processing, `Green` success, `Red` scam/danger) and a continuous `hi-IN` / `en-IN` `SpeechRecognizer` loop (`"Sathi"`, `"Saathi"`, `"Bhai"` wake words or tap-to-talk). |
-| **`HumanVoiceEngine`** | Configures Android `TextToSpeech` with `Locale("hi", "IN")`, selects the highest-quality neural/network Hindi voice, sets warm pitch (`1.05f`) and rate (`0.95f`), and drives a seamless echo-free mic loop via `onSpeechDone`. |
-| **`HybridIntentRouter`** | Routes offline commands (`<300ms`) locally and sends complex multi-app, screen-reading, or reasoning tasks to `gemini-2.5-flash` with live device state and screen UI context. |
-| **`VoiceAccessibilityService`** | Universal UI navigator (`dumpScreenJson()`, `clickByText()`, `tapAt()`, `scrollForward()`, `takeScreenshot()`, `goBack()`, `goHome()`, `openQuickSettings()`) with a strict safety blocklist rejecting `"Delete"`, `"Factory Reset"`, `"Format"`, and `"Uninstall"`. |
-| **`ActionExecutor`** | Executes Mom Essentials (contact save, WhatsApp messaging with mandatory confirmation, screenshot share), GPay UPI guide, Blinkit vs Zepto shopping flow, AI Phone Doctor self-healing, and Camera World Reader (`CameraReaderActivity`). |
-| **`SmartGalleryShareManager`** | Multi-slot date & visual/OCR gallery search using `MediaStore` + ML Kit (`image-labeling` & `text-recognition`), accessible Row/Column floating grid overlay, dual voice + touch selection, sensitive ID privacy warnings, and WhatsApp send. |
-| **`MainActivity`** | Single-screen setup wizard requesting runtime permissions, `SYSTEM_ALERT_WINDOW`, `WRITE_SETTINGS`, and `VoiceAccessibilityService`, then starting `FloatingAssistantService` and minimizing itself. |
+## Why we built it
 
----
+A familiar task like opening a family chat can require reading labels, typing a name, and finding a small button. Voice Sathi puts a draggable microphone orb over the current app. People with low vision, limited mobility, or limited reading confidence can ask for help in Hindi and hear what happened.
 
-## Key Features
+## What to try
 
-- **Offline Local Fast-Path (`<300ms`, no internet):** Torch/Flashlight toggle, Volume up/down, Battery status, Time/Date, Direct contact call, and **Emergency SOS** (`"Bachao"` / `"Madad karo"` -> loud alarm + GPS location via SMS & WhatsApp).
-- **Safe App & Messaging Controls:** Strict `OPEN_APP` vs `WHATSAPP_MSG` separation (`"WhatsApp kholo"` opens WhatsApp; sending messages requires exact/whole-word contact match + explicit Hindi voice confirmation).
-- **Safe GPay UPI Guide:** Double voice confirmation and guided UPI flow that stops safely at the UPI PIN screen.
-- **Blinkit vs Zepto Live Price Comparison:** Compares live grocery prices across Blinkit and Zepto screens in simple spoken Hindi.
-- **AI Phone Doctor:** Reads `Settings.System`, `AudioManager`, `StatFs` storage, and screen state (`DeviceStateCollector`) to diagnose issues in plain Hindi and self-heal (max 6 steps) after `"Haan"`.
-- **"Meri Aankhein" Camera World Reader:** Captures a rear-camera frame via `CameraReaderActivity` and uses `gemini-2.5-flash` multimodal vision to read medicine strips, currency notes, and bills aloud in Hindi.
-- **Smart Gallery Vision & Hybrid WhatsApp Share:** Finds photos by date + scene/OCR (`"23 November 2026 ki Diwali pic bhejo Hasan ko WhatsApp par"`), overlays Row/Column badges, and supports both voice (`"Row 2 ki 1st pic"`) and manual touch selection.
+| Say this | What happens | What it needs |
+| --- | --- | --- |
+| “Sathi, YouTube kholo” | Opens a matching installed app using Android's package manager. | A launchable app |
+| “Battery kitni hai?” | Speaks a device status update. | Local device state |
+| “Mamu ka WhatsApp chat khol” | Looks up the contact and opens the chat. | Contacts and WhatsApp |
+| “Ad skip kar” | Looks for a visible Skip button in YouTube. | Accessibility and a skippable ad |
+| “Mera data kitna bacha hai?” | Opens Vi and looks for a remaining-data label in GB or MB. | A signed-in Vi account and a readable dashboard |
+| “Dawai padh do” | Opens the camera reader for an image description. | Camera, internet and Gemini |
+| “Aadha liter Amul doodh, 1 kg tamatar, 1 kg aloo, 1 kg soyabean mangwana hai” | Parses four products, compares available prices and asks which store to use. | Internet, supported stores and visible prices |
 
----
+### Shopping and payments
 
-## Setup & Build
+- **Grocery** compares Blinkit, Zepto and Instamart. **Other shopping** compares Amazon and Flipkart. The comparison uses item prices, delivery, handling and any known free-delivery threshold. Incomplete prices and out-of-stock carts are excluded from ranking.
+- A store choice can add items to a real cart. The assistant checks the visible total and asks about COD or GPay. The user completes checkout. Cancelling may leave items in the cart.
+- “Mamu ko 10 rs bhejo NKGSB bank se” demonstrates contact readback and payment confirmation. Unlock the app and enter any PIN privately inside GPay. Never speak a PIN or OTP. Use a test contact and cancel before handoff during demos.
+- WhatsApp video calls and SIM forwarding are real actions. A confirmed forwarding request can redirect incoming calls. Support depends on the phone and carrier.
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/hasansaiyyed1990-cloud/voice-sathi-final-hackathon.git
-   cd voice-sathi-final-hackathon
-   ```
+## Build and install
 
-2. **Configure `local.properties`** (not committed to Git):
-   ```properties
-   sdk.dir=C\:\\Users\\<USER>\\AppData\\Local\\Android\\Sdk
-   GEMINI_API_KEY=your_gemini_api_key_here
-   ```
+| Android | Toolchain |
+| --- | --- |
+| Android 8.0+ (API 26), target 34, compile 35 | Java 17, Android Gradle Plugin 8.7.2, Gradle wrapper 8.11.1 |
 
-3. **Build & Install Debug APK:**
-   ```powershell
-   .\gradlew.bat assembleDebug --no-daemon --max-workers=1
-   adb install -r app\build\outputs\apk\debug\app-debug.apk
-   ```
+Install a JDK 17, Android SDK Platform 35, build tools and platform tools. Put `adb` on PATH. The Gradle wrapper is included. Android Studio is optional.
 
-4. **First-Time Phone Setup:**
-   - Open **Voice Sathi AI**, tap **Grant Permissions & Start Sathi**, and allow **Display over other apps** + **Modify system settings**.
-   - Enable **Voice Sathi Screen Assistant** in **Accessibility Settings**.
-   - Tap the glowing orb or say **"Sathi"** from any screen.
+```powershell
+git clone https://github.com/hasansaiyyed1990-cloud/voice-sathi-final-hackathon.git
+cd voice-sathi-final-hackathon
+```
+
+Create `local.properties` at the repository root. Adjust the SDK path for your machine. Leave the key empty for local-only testing.
+
+```properties
+sdk.dir=C:/Users/YOUR_USER/AppData/Local/Android/Sdk
+GEMINI_API_KEY=
+```
+
+For cloud features, use your own [Gemini API key](https://aistudio.google.com/apikey). Keep this file local. The first build needs internet to download dependencies.
+
+```powershell
+.\gradlew.bat assembleDebug --no-daemon --max-workers=1
+adb devices
+adb -d install -r app/build/outputs/apk/debug/app-debug.apk
+adb -d shell am start -n com.voicesathi.ai/.MainActivity
+```
+
+On macOS or Linux, use `./gradlew assembleDebug`. The output is `app/build/outputs/apk/debug/app-debug.apk`.
+
+### Set up the phone
+
+1. Open **Voice Sathi AI** and tap **Grant Permissions & Start Sathi**. Review the requested permissions on a test phone.
+2. Allow **Display over other apps** for the orb. **Modify system settings** allows Phone Doctor to adjust brightness.
+3. In Android Accessibility settings, enable **Voice Sathi Screen Assistant** if you want screen reading and interaction. Return to Voice Sathi.
+4. Tap the orb and say “YouTube kholo”. For hands-free use, try “Sathi, YouTube kholo”.
+
+Local routing works without Gemini. Speech recognition and spoken replies still depend on the phone's installed language packs and recognition provider. Install Hindi speech and TTS data before an offline demo.
+
+## How it works
+
+```mermaid
+flowchart TD
+    A[Wake word or orb tap] --> B[Android SpeechRecognizer]
+    B --> C[HybridIntentRouter]
+    C --> D[Local commands and Phone Doctor]
+    C --> E[Shopping and payment confirmations]
+    C --> F[Gemini for complex requests]
+    D --> G[Android intents and settings]
+    E --> H[Visible app controls]
+    F --> I[ActionExecutor]
+    I --> G
+    I --> H
+    G --> J[Hindi spoken feedback]
+    H --> J
+```
+
+| Source | Responsibility |
+| --- | --- |
+| [FloatingAssistantService](app/src/main/java/com/voicesathi/ai/FloatingAssistantService.java) · [HumanVoiceEngine](app/src/main/java/com/voicesathi/ai/HumanVoiceEngine.java) | Orb, listening turns and speech playback |
+| [HybridIntentRouter](app/src/main/java/com/voicesathi/ai/HybridIntentRouter.java) · [OfflineApps](app/src/main/java/com/voicesathi/ai/OfflineApps.java) | Local intent matching, app lookup and Gemini fallback |
+| [ActionExecutor](app/src/main/java/com/voicesathi/ai/ActionExecutor.java) · [VoiceAccessibilityService](app/src/main/java/com/voicesathi/ai/VoiceAccessibilityService.java) | Contacts, device actions and visible UI controls |
+| [CameraReaderActivity](app/src/main/java/com/voicesathi/ai/CameraReaderActivity.java) · [SmartGalleryShareManager](app/src/main/java/com/voicesathi/ai/SmartGalleryShareManager.java) | Camera capture and ML Kit gallery search |
+| [ShoppingFlow](app/src/main/java/com/voicesathi/ai/ShoppingFlow.java) · [PaymentGuide](app/src/main/java/com/voicesathi/ai/PaymentGuide.java) | Multi-step flows, confirmations and handoff |
+
+## Privacy and limits
+
+This is a hackathon prototype. Use a dedicated test device and sample data.
+
+- Accessibility can read screen content and interact with other apps. Microphone, contacts, media, calls, SMS, location and camera permissions support different actions. Review them before use.
+- Cloud requests can include speech transcripts, device state, screen text, shopping queries or a captured image. Avoid sensitive screens. A debug APK can expose a key compiled into it. Never distribute a key-bearing APK. Use a server-side credential service before public deployment.
+- Third-party app layouts, localization, account state and network conditions affect results. If a number, price or button is unclear, check it manually. Camera descriptions are unsuitable for deciding medication or dosage.
+
+See the [demo and testing guide](docs/DEMO.md) for a rehearsal plan, troubleshooting and cleanup.
