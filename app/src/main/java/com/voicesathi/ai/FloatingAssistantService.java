@@ -486,7 +486,7 @@ public class FloatingAssistantService extends Service {
                 String lang = useEnglishFallback ? "en-IN" : "hi-IN";
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
-                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false); // true + no offline hi-IN pack = ERROR_NETWORK loop
                 intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
                 intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
 
@@ -573,8 +573,13 @@ public class FloatingAssistantService extends Service {
             // Toggle hi-IN <-> en-IN fallback on recognition/language errors
             if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                 useEnglishFallback = !useEnglishFallback;
-            } else if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT) {
+            } else if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT
+                    || error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                    || error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+                    || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
                 destroyRecognizer();
+                scheduleRestartListening(3000L); // back off, do not hammer every 500ms
+                return;
             }
 
             if (isActiveCommandMode && error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {

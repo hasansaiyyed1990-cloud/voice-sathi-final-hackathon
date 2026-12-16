@@ -109,11 +109,22 @@ final class ShoppingScreen {
         if(root==null || !store.pkg.equals(String.valueOf(root.getPackageName()))
                 || !store.pkg.equals(String.valueOf(node.getPackageName()))
                 || node.getWindowId()!=root.getWindowId() || !node.refresh() || !node.isEnabled()
-                || !node.isVisibleToUser() || !node.isClickable() || node.isEditable()
+                || !node.isVisibleToUser() || node.isEditable()
                 || !allowed.matcher(label(node)).matches()) return false;
         String all=label(node)+" "+node.getContentDescription();
         if(ShoppingList.BLOCK.matcher(all).find() || all.matches("(?iu).*(pay|order|buy|checkout|subscribe|remove|भुगतान).*")) return false;
-        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        // Blinkit/Zepto (React Native): the "ADD" text node is usually NOT
+        // clickable; its parent container is. Climb up to 4 levels, then
+        // fall back to a gesture tap on the label centre.
+        AccessibilityNodeInfo target=node;
+        for(int depth=0;depth<4 && target!=null && !target.isClickable();depth++)
+            target=target.getParent();
+        if(target!=null && target.isClickable() && target.isEnabled() && target.isVisibleToUser()
+                && store.pkg.equals(String.valueOf(target.getPackageName()))
+                && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true;
+        android.graphics.Rect box=new android.graphics.Rect();
+        node.getBoundsInScreen(box);
+        return !box.isEmpty() && acc.tapAt(box.centerX(),box.centerY());
     }
 
     boolean add(Product p) { return tap(p.button,ADD); }

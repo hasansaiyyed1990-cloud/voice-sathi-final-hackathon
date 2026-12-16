@@ -780,7 +780,7 @@ public class HybridIntentRouter {
         if (key.isEmpty() || key.equals("PASTE_YOUR_AIzaSy_KEY_HERE")) throw new java.io.IOException("Key missing");
         for (int attempt = 0; attempt < 2; attempt++) {
             boolean lite = useLite || attempt > 0;
-            String endpoint = lite ? GEMINI_ENDPOINT.replace("gemini-2.5-flash", "gemini-3.5-flash-lite") : GEMINI_ENDPOINT;
+            String endpoint = lite ? GEMINI_ENDPOINT.replace("gemini-2.5-flash", "gemini-2.5-flash-lite") : GEMINI_ENDPOINT;
             HttpURLConnection conn = (HttpURLConnection) new URL(endpoint + Uri.encode(key)).openConnection();
             try {
                 conn.setInstanceFollowRedirects(false);
@@ -890,8 +890,17 @@ public class HybridIntentRouter {
             return true;
         }
 
-        if (containsAny(normalized, "whatsapp") && containsAny(normalized, "message", "bhej", "bhejo", "likho", "bolo")) {
-            String cleaned = rawSpeech.replaceAll("(?i)\\b(whatsapp|par|mein|ko|message|bhejo|bhej|do|likho|bolo|ki)\\b", " ")
+        // SpeechRecognizer hi-IN returns Devanagari, so normalize keywords first,
+        // otherwise "मम्मी को व्हाट्सएप पर हाय भेजो" never matches and falls to Gemini.
+        String waSpeech = normalized
+                .replaceAll("व्हाट्सएप|व्हाट्सऐप|वॉट्सऐप|वाट्सएप", "whatsapp")
+                .replaceAll("मैसेज|मेसेज", "message")
+                .replaceAll("भेजो|भेज", "bhej")
+                .replaceAll("लिखो", "likho").replaceAll("बोलो", "bolo")
+                .replaceAll("मम्मी", "mummy").replaceAll("माँ|मां", "maa")
+                .replaceAll("(?<![\\p{L}\\p{M}0-9])(?:को|पर|पे|में)(?![\\p{L}\\p{M}0-9])", " ");
+        if (containsAny(waSpeech, "whatsapp") && containsAny(waSpeech, "message", "msg", "bhej", "bhejo", "likho", "bolo")) {
+            String cleaned = waSpeech.replaceAll("(?i)\\b(whatsapp|par|per|pe|mein|me|ko|message|msg|bhejo|bhej|do|likho|bolo|ki)\\b", " ")
                     .replaceAll("\\s+", " ").trim();
             String[] parts = cleaned.split("\\s+", 2);
             String contact = parts.length > 0 ? parts[0].trim() : "";

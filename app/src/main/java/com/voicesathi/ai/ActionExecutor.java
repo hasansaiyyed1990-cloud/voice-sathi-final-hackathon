@@ -268,11 +268,24 @@ public class ActionExecutor {
             speakUpdate("WhatsApp khol kar " + msg.displayName + " ko message bhej rahi hoon.");
             try {
                 String encodedMsg = Uri.encode(msg.messageText);
-                Intent intent = new Intent(Intent.ACTION_VIEW);
-                intent.setData(Uri.parse("https://wa.me/" + msg.phoneDigits + "?text=" + encodedMsg));
-                intent.setPackage("com.whatsapp");
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                context.startActivity(intent);
+                String phone = international(msg.phoneDigits);
+                if (phone.isEmpty()) phone = msg.phoneDigits;
+                // Try WhatsApp app first, then browser/deep-link fallback so the
+                // user never sees Android's "no such app" toast.
+                String[] urls = {
+                        "https://wa.me/" + phone + "?text=" + encodedMsg,
+                        "https://api.whatsapp.com/send?phone=" + phone + "&text=" + encodedMsg};
+                boolean opened = false;
+                for (int i = 0; i < urls.length && !opened; i++) {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(urls[i]));
+                        if (i == 0) intent.setPackage("com.whatsapp");
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        context.startActivity(intent);
+                        opened = true;
+                    } catch (RuntimeException missing) { /* try next */ }
+                }
+                if (!opened) throw new IllegalStateException("WhatsApp not reachable");
 
                 // Wait for WhatsApp chat screen to open, then auto-click Send
                 Thread.sleep(2400);
@@ -741,7 +754,8 @@ public class ActionExecutor {
                     if (name == null || num == null) continue;
                     String clean = num.replaceAll("[^0-9]", "");
                     if (clean.length() < 10) continue;
-                    String formattedDigits = clean.length() == 10 ? "91" + clean : clean;
+                    String formattedDigits = international(clean);
+                    if (formattedDigits.isEmpty()) continue;
                     String lowerName = name.trim().toLowerCase(Locale.ROOT);
 
                     // Exact match wins immediately
@@ -749,9 +763,10 @@ public class ActionExecutor {
                         return new ResolvedContact(name.trim(), formattedDigits);
                     }
                     // Strong whole-word match (never random weak substring)
+                    boolean alias = needle.matches("mummy|mom|maa|mother");
                     if (wordMatch == null && needle.length() >= 3) {
                         for (String token : lowerName.split("\\s+")) {
-                            if (token.equals(needle)) {
+                            if (token.equals(needle) || (alias && token.matches("mummy|mom|maa|rabana"))) {
                                 wordMatch = new ResolvedContact(name.trim(), formattedDigits);
                                 break;
                             }
