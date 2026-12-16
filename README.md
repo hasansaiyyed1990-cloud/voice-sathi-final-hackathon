@@ -1,114 +1,114 @@
 # Voice Sathi AI
 
-**A Hindi and Hinglish voice assistant for Android that helps people use the phone they already have.**
+Voice Sathi AI is an Android voice assistant for Indian families. It helps illiterate, blind, and elderly users control their phone with simple Hindi voice commands. It works offline for common tasks and uses Google Gemini for harder tasks.
 
-[Try the demo](docs/DEMO.md) · [Build the app](#build-and-install) · [Explore the code](#how-it-works) · [Privacy and limits](#privacy-and-limits)
+## Features
 
-> **You** — “Sathi, screen kala ho gaya. Kuch dikh nahi raha.”
->
-> **Voice Sathi** — “अभी स्क्रीन की रोशनी 2 प्रतिशत है। क्या मैं स्क्रीन की रोशनी 75 प्रतिशत कर दूँ?”
->
-> **You** — “Haan.”
->
-> **Voice Sathi** — “स्क्रीन की रोशनी 75 प्रतिशत कर दी।”
+- Hindi voice commands with wake word "Sathi" / "Bhai".
+- Offline app launcher for WhatsApp, Google Pay, Blinkit, Zepto, YouTube, Chrome, and other installed apps.
+- GPay UPI payments by voice, with two Hindi voice confirmations before opening Google Pay.
+- Automatic Google Pay screen navigation using the Accessibility Service, stopping at the UPI PIN screen.
+- WhatsApp message sending by voice.
+- Phone health diagnosis and simple fixes.
+- Camera world reader ("Meri Aankhein") using on-device ML Kit and Gemini.
+- Grocery price comparison for Blinkit and Zepto.
+- Emergency SOS with alarm, GPS location, SMS, and WhatsApp.
 
-This is the Phone Doctor demo. The assistant reads the brightness setting, asks permission, and applies the change locally. Someone who cannot see the screen can recover without finding a slider or opening a menu.
+## Tech stack
 
-## Why we built it
+- Language: Java
+- Platform: Android (minSdk 26, targetSdk 34, compileSdk 35)
+- Build: Gradle 8.11.1, Android Gradle Plugin 8.7.2
+- AI: Google Gemini 2.5 Flash
+- ML: Google ML Kit (image labeling, text recognition)
+- UI: AndroidX AppCompat, Material Components
 
-A familiar task like opening a family chat can require reading labels, typing a name, and finding a small button. Voice Sathi puts a draggable microphone orb over the current app. People with low vision, limited mobility, or limited reading confidence can ask for help in Hindi and hear what happened.
+## Prerequisites
 
-## What to try
+- Android Studio (or Android SDK command-line tools)
+- JDK 17
+- Android SDK with platform `android-35`
+- An Android device or emulator with Android 8.0 (API 26) or newer
+- ADB for install and testing
 
-| Say this | What happens | What it needs |
-| --- | --- | --- |
-| “Sathi, YouTube kholo” | Opens a matching installed app using Android's package manager. | A launchable app |
-| “Battery kitni hai?” | Speaks a device status update. | Local device state |
-| “Mamu ka WhatsApp chat khol” | Looks up the contact and opens the chat. | Contacts and WhatsApp |
-| “Ad skip kar” | Looks for a visible Skip button in YouTube. | Accessibility and a skippable ad |
-| “Mera data kitna bacha hai?” | Opens Vi and looks for a remaining-data label in GB or MB. | A signed-in Vi account and a readable dashboard |
-| “Dawai padh do” | Opens the camera reader for an image description. | Camera, internet and Gemini |
-| “Aadha liter Amul doodh, 1 kg tamatar, 1 kg aloo, 1 kg soyabean mangwana hai” | Parses four products, compares available prices and asks which store to use. | Internet, supported stores and visible prices |
+## Setup
 
-### Shopping and payments
-
-- **Grocery** compares Blinkit, Zepto and Instamart. **Other shopping** compares Amazon and Flipkart. The comparison uses item prices, delivery, handling and any known free-delivery threshold. Incomplete prices and out-of-stock carts are excluded from ranking.
-- A store choice can add items to a real cart. The assistant checks the visible total and asks about COD or GPay. The user completes checkout. Cancelling may leave items in the cart.
-- “Mamu ko 10 rs bhejo NKGSB bank se” demonstrates contact readback and payment confirmation. Unlock the app and enter any PIN privately inside GPay. Never speak a PIN or OTP. Use a test contact and cancel before handoff during demos.
-- WhatsApp video calls and SIM forwarding are real actions. A confirmed forwarding request can redirect incoming calls. Support depends on the phone and carrier.
-
-## Build and install
-
-| Android | Toolchain |
-| --- | --- |
-| Android 8.0+ (API 26), target 34, compile 35 | Java 17, Android Gradle Plugin 8.7.2, Gradle wrapper 8.11.1 |
-
-Install a JDK 17, Android SDK Platform 35, build tools and platform tools. Put `adb` on PATH. The Gradle wrapper is included. Android Studio is optional.
-
-```powershell
-git clone https://github.com/hasansaiyyed1990-cloud/voice-sathi-final-hackathon.git
-cd voice-sathi-final-hackathon
-```
-
-Create `local.properties` at the repository root. Adjust the SDK path for your machine. Leave the key empty for local-only testing.
+1. Clone the repository.
+2. Create a file named `local.properties` in the project root.
+3. Add the Android SDK path and your Gemini API key:
 
 ```properties
-sdk.dir=C:/Users/YOUR_USER/AppData/Local/Android/Sdk
-GEMINI_API_KEY=
+sdk.dir=C:\\Users\\<you>\\AppData\\Local\\Android\\Sdk
+GEMINI_API_KEY=YOUR_AIzaSy_KEY
 ```
 
-For cloud features, use your own [Gemini API key](https://aistudio.google.com/apikey). Keep this file local. The first build needs internet to download dependencies.
+4. (Optional) A verified key can be stored as `GEMINI_VERIFIED_KEY`.
 
-```powershell
-.\gradlew.bat assembleDebug --no-daemon --max-workers=1
-adb devices
-adb -d install -r app/build/outputs/apk/debug/app-debug.apk
-adb -d shell am start -n com.voicesathi.ai/.MainActivity
+## Build
+
+```bash
+./gradlew.bat assembleDebug --no-daemon --max-workers=1
 ```
 
-On macOS or Linux, use `./gradlew assembleDebug`. The output is `app/build/outputs/apk/debug/app-debug.apk`.
+On Windows use `gradlew.bat`. On macOS/Linux use `./gradlew`.
 
-### Set up the phone
+## Install
 
-1. Open **Voice Sathi AI** and tap **Grant Permissions & Start Sathi**. Review the requested permissions on a test phone.
-2. Allow **Display over other apps** for the orb. **Modify system settings** allows Phone Doctor to adjust brightness.
-3. In Android Accessibility settings, enable **Voice Sathi Screen Assistant** if you want screen reading and interaction. Return to Voice Sathi.
-4. Tap the orb and say “YouTube kholo”. For hands-free use, try “Sathi, YouTube kholo”.
-
-Local routing works without Gemini. Speech recognition and spoken replies still depend on the phone's installed language packs and recognition provider. Install Hindi speech and TTS data before an offline demo.
-
-## How it works
-
-```mermaid
-flowchart TD
-    A[Wake word or orb tap] --> B[Android SpeechRecognizer]
-    B --> C[HybridIntentRouter]
-    C --> D[Local commands and Phone Doctor]
-    C --> E[Shopping and payment confirmations]
-    C --> F[Gemini for complex requests]
-    D --> G[Android intents and settings]
-    E --> H[Visible app controls]
-    F --> I[ActionExecutor]
-    I --> G
-    I --> H
-    G --> J[Hindi spoken feedback]
-    H --> J
+```bash
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-| Source | Responsibility |
-| --- | --- |
-| [FloatingAssistantService](app/src/main/java/com/voicesathi/ai/FloatingAssistantService.java) · [HumanVoiceEngine](app/src/main/java/com/voicesathi/ai/HumanVoiceEngine.java) | Orb, listening turns and speech playback |
-| [HybridIntentRouter](app/src/main/java/com/voicesathi/ai/HybridIntentRouter.java) · [OfflineApps](app/src/main/java/com/voicesathi/ai/OfflineApps.java) | Local intent matching, app lookup and Gemini fallback |
-| [ActionExecutor](app/src/main/java/com/voicesathi/ai/ActionExecutor.java) · [VoiceAccessibilityService](app/src/main/java/com/voicesathi/ai/VoiceAccessibilityService.java) | Contacts, device actions and visible UI controls |
-| [CameraReaderActivity](app/src/main/java/com/voicesathi/ai/CameraReaderActivity.java) · [SmartGalleryShareManager](app/src/main/java/com/voicesathi/ai/SmartGalleryShareManager.java) | Camera capture and ML Kit gallery search |
-| [ShoppingFlow](app/src/main/java/com/voicesathi/ai/ShoppingFlow.java) · [PaymentGuide](app/src/main/java/com/voicesathi/ai/PaymentGuide.java) | Multi-step flows, confirmations and handoff |
+## First run on a device
 
-## Privacy and limits
+1. Open the app.
+2. Grant all requested permissions (mic, contacts, call, camera, location, SMS, notifications).
+3. Allow "Display over other apps" and "Modify system settings".
+4. Enable the "Voice Sathi Screen Assistant" Accessibility Service in Android settings.
+5. The app starts a foreground service and shows a floating orb. Tap the orb and speak.
 
-This is a hackathon prototype. Use a dedicated test device and sample data.
+## Voice commands
 
-- Accessibility can read screen content and interact with other apps. Microphone, contacts, media, calls, SMS, location and camera permissions support different actions. Review them before use.
-- Cloud requests can include speech transcripts, device state, screen text, shopping queries or a captured image. Avoid sensitive screens. A debug APK can expose a key compiled into it. Never distribute a key-bearing APK. Use a server-side credential service before public deployment.
-- Third-party app layouts, localization, account state and network conditions affect results. If a number, price or button is unclear, check it manually. Camera descriptions are unsuitable for deciding medication or dosage.
+- Open an app: "WhatsApp kholo", "GPay kholo", "Blinkit kholo", "Zepto kholo".
+- Pay with GPay: "gpay se <name> ko <amount> bhej", for example "gpay se Rahul ko 500 bhej".
+  - The assistant asks two Hindi confirmations before opening Google Pay.
+  - It stops at the UPI PIN screen and says: "Amount bhar diya hai, ab suraksha ke liye apna UPI PIN khud daalein."
+- WhatsApp message: "WhatsApp par <name> ko <message> bhej".
+- Phone health: "phone theek karo" or describe the issue.
+- Camera reader: "meri aankhein" then point the camera at an object.
+- Emergency: "bachao" or "madad karo".
 
-See the [demo and testing guide](docs/DEMO.md) for a rehearsal plan, troubleshooting and cleanup.
+## GPay automation notes
+
+- Google Pay must be installed (`com.google.android.apps.nbu.paisa.user`).
+- The flow uses the Accessibility Service to tap and type on Google Pay screens.
+- It never enters the UPI PIN. The user enters the PIN manually.
+- On devices where Google Pay is locked behind a Google PIN, the accessibility steps cannot run until Google Pay is unlocked.
+
+## Project structure
+
+```
+app/src/main/java/com/voicesathi/ai/
+  MainActivity.java              Permission and setup screen
+  FloatingAssistantService.java  Foreground service, orb, speech loop
+  HybridIntentRouter.java        Offline fast path + Gemini routing
+  ActionExecutor.java            Contacts, WhatsApp, GPay flow, camera, phone doctor
+  OfflineApps.java               Offline app launcher
+  VoiceAccessibilityService.java  Accessibility helpers
+  ...
+app/src/main/AndroidManifest.xml
+app/src/main/res/
+```
+
+## Permissions
+
+The app requests microphone, contacts, call, camera, location, SMS, storage/media, overlay, write settings, foreground service (microphone type), and notification permissions. The accessibility service must be enabled by the user.
+
+## Security
+
+- Do not commit `local.properties`. It contains your SDK path and API key.
+- The Gemini API key is read from `local.properties` into `BuildConfig.GEMINI_API_KEY`.
+- The app never stores or transmits the UPI PIN.
+
+## License
+
+MIT License. See LICENSE file if present.

@@ -347,30 +347,21 @@ public class ActionExecutor {
 
             new Thread(() -> {
                 try {
-                    long flowStart = System.currentTimeMillis();
-                    Log.d(TAG, "GPay flow start");
                     VoiceAccessibilityService acc;
                     // Wait for GPay to open
-                    int openedAfter = -1;
                     for (int i = 0; i < 12; i++) {
                         Thread.sleep(1000);
                         acc = VoiceAccessibilityService.getInstance();
                         if (acc != null && acc.getRootInActiveWindow() != null) {
                             CharSequence pkg = acc.getRootInActiveWindow().getPackageName();
                             if (pkg != null && "com.google.android.apps.nbu.paisa.user".equals(pkg.toString())) {
-                                openedAfter = i + 1;
                                 break;
                             }
                         }
                     }
-                    Log.d(TAG, "GPay opened after " + openedAfter + "s (elapsed " + (System.currentTimeMillis() - flowStart) + "ms)");
-                    if (openedAfter < 0) {
-                        // continue anyway
-                    }
 
                     // Step 1: tap "Pay contacts" / "Pay phone number" or search bar
-                    boolean step1 = false;
-                    for (int i = 0; i < 8 && !step1; i++) {
+                    for (int i = 0; i < 8; i++) {
                         acc = VoiceAccessibilityService.getInstance();
                         if (acc != null) {
                             boolean tapped = false;
@@ -380,65 +371,55 @@ public class ActionExecutor {
                             if (!tapped) {
                                 tapped = acc.clickByText("Search") || tapped;
                             }
-                            step1 = tapped;
+                            if (tapped) {
+                                break;
+                            }
                         }
-                        if (!step1) Thread.sleep(1000);
+                        Thread.sleep(1000);
                     }
-                    Log.d(TAG, "GPay step1 (pay contacts/search) = " + step1 + " elapsed " + (System.currentTimeMillis() - flowStart) + "ms");
                     Thread.sleep(1500);
 
                     // Step 2: input recipient phone/name into focused EditText
                     acc = VoiceAccessibilityService.getInstance();
-                    boolean typed = false;
                     if (acc != null) {
-                        typed = acc.typeIntoFocusedField(phoneOrName);
+                        acc.typeIntoFocusedField(phoneOrName);
                     }
-                    Log.d(TAG, "GPay step2 type '" + phoneOrName + "' = " + typed + " elapsed " + (System.currentTimeMillis() - flowStart) + "ms");
                     Thread.sleep(1500);
 
                     // tap matching contact result
                     acc = VoiceAccessibilityService.getInstance();
-                    boolean contactTapped = false;
                     if (acc != null) {
-                        contactTapped = acc.clickByText(phoneOrName);
-                        if (!contactTapped && !phoneOrName.equals(recipientLabel)) {
-                            contactTapped = acc.clickByText(recipientLabel);
+                        boolean tapped = acc.clickByText(phoneOrName);
+                        if (!tapped && !phoneOrName.equals(recipientLabel)) {
+                            acc.clickByText(recipientLabel);
                         }
                     }
-                    Log.d(TAG, "GPay step2 contact tap = " + contactTapped + " elapsed " + (System.currentTimeMillis() - flowStart) + "ms");
                     Thread.sleep(2000);
 
                     // Step 3: tap "Pay"
                     acc = VoiceAccessibilityService.getInstance();
-                    boolean payTapped = false;
                     if (acc != null) {
-                        payTapped = acc.clickByText("Pay");
+                        acc.clickByText("Pay");
                     }
-                    Log.d(TAG, "GPay step3 'Pay' tap = " + payTapped + " elapsed " + (System.currentTimeMillis() - flowStart) + "ms");
                     Thread.sleep(1500);
 
                     // enter amount into amount field
                     acc = VoiceAccessibilityService.getInstance();
-                    boolean amountTyped = false;
                     if (acc != null) {
-                        amountTyped = acc.typeIntoFocusedField(amount);
+                        acc.typeIntoFocusedField(amount);
                     }
-                    Log.d(TAG, "GPay amount type '" + amount + "' = " + amountTyped + " elapsed " + (System.currentTimeMillis() - flowStart) + "ms");
                     Thread.sleep(1200);
 
                     // tap proceed arrow / proceed button
                     acc = VoiceAccessibilityService.getInstance();
-                    boolean proceedTapped = false;
                     if (acc != null) {
-                        proceedTapped = acc.clickByText("Proceed");
-                        if (!proceedTapped) proceedTapped = acc.clickByText("Next");
-                        if (!proceedTapped) proceedTapped = acc.clickByText("Continue");
+                        boolean tapped = acc.clickByText("Proceed");
+                        if (!tapped) tapped = acc.clickByText("Next");
+                        if (!tapped) tapped = acc.clickByText("Continue");
                     }
-                    Log.d(TAG, "GPay proceed tap = " + proceedTapped + " elapsed " + (System.currentTimeMillis() - flowStart) + "ms");
                     Thread.sleep(1500);
 
                     // Strictly stop at UPI PIN screen
-                    Log.d(TAG, "GPay flow complete in " + (System.currentTimeMillis() - flowStart) + "ms");
                     speakUpdate("Amount bhar diya hai, ab suraksha ke liye apna UPI PIN khud daalein.");
                     deliver(callback, true, false, false,
                             "Amount bhar diya hai, ab suraksha ke liye apna UPI PIN khud daalein.");

@@ -49,10 +49,6 @@ import java.util.Locale;
  */
 public class FloatingAssistantService extends Service {
 
-    private static volatile FloatingAssistantService instance;
-    public static FloatingAssistantService getInstance() { return instance; }
-    public boolean isReady() { return intentRouter != null && voiceEngine != null; }
-
     private static final String TAG = "FloatingAssistantSvc";
     private static final String CHANNEL_ID = "voice_sathi_channel";
     private static final int NOTIFICATION_ID = 1001;
@@ -87,7 +83,6 @@ public class FloatingAssistantService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        instance = this;
         createNotificationChannel();
         startForegroundWithMicrophone();
 
@@ -132,10 +127,20 @@ public class FloatingAssistantService extends Service {
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build();
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-        } else {
-            startForeground(NOTIFICATION_ID, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "startForeground with microphone type failed, falling back", e);
+            try {
+                startForeground(NOTIFICATION_ID, notification);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -250,41 +255,115 @@ public class FloatingAssistantService extends Service {
     private PaymentGuide payment;
     private boolean commandBusy;
     private int turn;
+    private volatile boolean isSpeaking = false;
+    private Runnable ttsWatchdogRunnable;
 
     private void cancelShoppingTurn() {
         turn++;
         commandBusy = false;
+        isSpeaking = false;
+        cancelTtsWatchdog();
         isActiveCommandMode = false;
         intentRouter.cancelShopping();
-        voiceEngine.stop();
+        if (voiceEngine != null) {
+            voiceEngine.stop();
+        }
         destroyRecognizer();
         updateOrbState(OrbState.IDLE, false);
         scheduleRestartListening(750);
     }
 
     private void onOrbTapped() {
-        if (intentRouter.shoppingActive()) {
+        if (intentRouter != null && intentRouter.shoppingActive()) {
             cancelShoppingTurn();
             return;
-        }
-        if (commandBusy && !voiceEngine.isSpeaking()) return;
-        if (commandBusy) {
-            turn++;
-            commandBusy = false;
         }
         if (payment != null) {
             payment.tap();
             return;
         }
-        if (voiceEngine != null && voiceEngine.isSpeaking()) {
+
+        // Force-reset TTS, flags, and SpeechRecognizer on orb tap
+        turn++;
+        commandBusy = false;
+        isSpeaking = false;
+        cancelTtsWatchdog();
+        mainHandler.removeCallbacks(restartRunnable);
+
+        if (voiceEngine != null) {
             voiceEngine.stop();
         }
         if (intentRouter != null) {
             intentRouter.stopAlarm();
         }
+
         isActiveCommandMode = true;
         updateOrbState(OrbState.LISTENING, true);
-        restartListeningImmediate();
+
+        new Handler(Looper.getMainLooper()).post(() -> {
+            if (isDestroyed) {
+                return;
+            }
+            destroyRecognizer();
+            isListening = false;
+            startListeningLoop();
+        });
+    }
+
+    private void cancelTtsWatchdog() {
+        if (ttsWatchdogRunnable != null) {
+            mainHandler.removeCallbacks(ttsWatchdogRunnable);
+            ttsWatchdogRunnable = null;
+        }
+    }
+
+    private void speakWithWatchdog(String text, HumanVoiceEngine.SpeechDoneCallback onDone) {
+        mainHandler.removeCallbacks(restartRunnable);
+        destroyRecognizer();
+        cancelTtsWatchdog();
+
+        isSpeaking = true;
+        final int expectedTurn = turn;
+        final boolean[] completed = {false};
+
+        ttsWatchdogRunnable = () -> {
+            if (completed[0] || isDestroyed || expectedTurn != turn) {
+                return;
+            }
+            completed[0] = true;
+            Log.w(TAG, "TTS 6s safety watchdog triggered; resetting mic state");
+            isSpeaking = false;
+            commandBusy = false;
+            if (onDone != null) {
+                onDone.onSpeechDone();
+            } else {
+                isActiveCommandMode = false;
+                updateOrbState(OrbState.IDLE, false);
+                scheduleRestartListening(350L);
+            }
+        };
+        mainHandler.postDelayed(ttsWatchdogRunnable, 6000L);
+
+        if (voiceEngine == null) {
+            cancelTtsWatchdog();
+            isSpeaking = false;
+            if (onDone != null) {
+                onDone.onSpeechDone();
+            }
+            return;
+        }
+
+        voiceEngine.speak(text, () -> {
+            if (completed[0]) {
+                return;
+            }
+            completed[0] = true;
+            cancelTtsWatchdog();
+            isSpeaking = false;
+            if (onDone != null) {
+                onDone.onSpeechDone();
+            }
+        });
     }
 
     private void updateOrbState(OrbState state, boolean vibrate) {
@@ -384,7 +463,7 @@ public class FloatingAssistantService extends Service {
             Log.w(TAG, "RECORD_AUDIO not granted");
             return;
         }
-        if (voiceEngine != null && voiceEngine.isSpeaking()) {
+        if (isSpeaking) {
             return;
         }
 
@@ -554,9 +633,7 @@ public class FloatingAssistantService extends Service {
                     // Wake word only -> greet and enter active command mode
                     isActiveCommandMode = true;
                     updateOrbState(OrbState.LISTENING, true);
-                    mainHandler.removeCallbacks(restartRunnable);
-                    destroyRecognizer();
-                    voiceEngine.speak("Haan ji, boliye?", () -> {
+                    speakWithWatchdog("Haan ji, boliye?", () -> {
                         if (!isDestroyed) {
                             scheduleRestartListening(350L);
                         }
@@ -607,9 +684,7 @@ public class FloatingAssistantService extends Service {
                 updateOrbState(OrbState.IDLE, false);
             }
 
-            mainHandler.removeCallbacks(restartRunnable);
-            destroyRecognizer();
-            voiceEngine.speak(result.spokenReply, () -> {
+            speakWithWatchdog(result.spokenReply, () -> {
                 if (isDestroyed || currentTurn != turn) {
                     return;
                 }
@@ -648,48 +723,8 @@ public class FloatingAssistantService extends Service {
                 .trim();
     }
 
-    public static void debugRoute(Context context, String command) {
-        if (command == null) return;
-        try {
-            context.startForegroundService(new Intent(context, FloatingAssistantService.class));
-        } catch (Exception e) {
-            Log.w(TAG, "debugRoute start service failed", e);
-        }
-        new Thread(() -> {
-            long deadline = System.currentTimeMillis() + 8000;
-            while (true) {
-                FloatingAssistantService svcCheck = FloatingAssistantService.getInstance();
-                if (svcCheck != null && svcCheck.isReady()) break;
-                if (System.currentTimeMillis() >= deadline) break;
-                try { Thread.sleep(200); } catch (InterruptedException ignored) { }
-            }
-            FloatingAssistantService svc = FloatingAssistantService.getInstance();
-            if (svc != null) {
-                svc.processDebugCommand(command);
-            } else {
-                Log.e(TAG, "DEBUG_ROUTE: service instance not available");
-            }
-        }).start();
-    }
-
-    public void processDebugCommand(String command) {
-        Log.d(TAG, "DEBUG_ROUTE command: " + command);
-        if (intentRouter == null || voiceEngine == null) {
-            Log.e(TAG, "DEBUG_ROUTE: router/engine null");
-            return;
-        }
-        intentRouter.route(command, result -> {
-            Log.d(TAG, "DEBUG_ROUTE result: success=" + result.isSuccess
-                    + " followUp=" + result.expectFollowUp + " msg=" + result.spokenReply);
-            try {
-                voiceEngine.speak(result.spokenReply, null);
-            } catch (Exception ignored) { }
-        });
-    }
-
     @Override
     public void onDestroy() {
-        if (instance == this) instance = null;
         if (payment != null) payment.close();
         isDestroyed = true;
         mainHandler.removeCallbacksAndMessages(null);
