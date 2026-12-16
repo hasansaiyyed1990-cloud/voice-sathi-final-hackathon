@@ -7,7 +7,12 @@ def localPropertiesFile = rootProject.file('local.properties')
 if (localPropertiesFile.exists()) {
     localPropertiesFile.withInputStream { localProperties.load(it) }
 }
-def geminiApiKey = localProperties.getProperty('GEMINI_API_KEY', '').trim()
+// Also check app/local.properties (common mistake) and strip quotes
+def appLocal = new Properties()
+def appLocalFile = file('local.properties')
+if (appLocalFile.exists()) appLocalFile.withInputStream { appLocal.load(it) }
+def geminiApiKey = (localProperties.getProperty('GEMINI_API_KEY', '')
+        ?: appLocal.getProperty('GEMINI_API_KEY', '')).trim().replaceAll('^["\']|["\']$', '')
 if (!geminiApiKey || geminiApiKey == 'PASTE_YOUR_AIzaSy_KEY_HERE') {
     geminiApiKey = project.findProperty('GEMINI_API_KEY') ?: localProperties.getProperty('GEMINI_VERIFIED_KEY', '')
 }
@@ -25,6 +30,7 @@ android {
 
         // Loaded from local.properties (or Gradle property fallback)
         buildConfigField "String", "GEMINI_API_KEY", "\"${geminiApiKey}\""
+        if (!geminiApiKey) println "WARNING: GEMINI_API_KEY empty - add it to project-root local.properties and rebuild, else app says key set nahi hai."
     }
 
     buildTypes {
